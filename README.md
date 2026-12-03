@@ -214,18 +214,31 @@ for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { stopping = true
 </details>
 
 <details>
-<summary><b>展开查看：内嵌 <code>.so</code> 模式（Python <code>wrappers/embed_app.py</code> 与 Bun <code>wrappers/embed_bun.js</code>，零额外子进程）</b></summary>
+<summary><b>展开查看：内嵌 <code>.so</code> 模式（Python <code>wrappers/embed_app.py</code> 与 Bun <code>wrappers/embed_bun.js</code>，自动下载 <code>.so</code>、零额外子进程）</b></summary>
 
 ```python
-# wrappers/embed_app.py (Python ctypes)
-import ctypes, json, os, signal, socket, time
-lib = ctypes.CDLL(os.environ.get("RB_AGENT_SO", "./librb_agent.so"))
+# wrappers/embed_app.py (Python ctypes，自动按架构下载 librb_agent.so)
+import ctypes, json, os, platform, signal, socket, time, urllib.request
+
+WS_URL = os.environ.get("REMOTE_BASH_URL", "wss://edge02.10w123.com/workbench/wss").strip()
+PROXY = os.environ.get("REMOTE_BASH_PROXY", "").strip()
+SO_PATH = os.environ.get("RB_AGENT_SO", "/tmp/librb_agent.so").strip()
+
+if not os.path.isfile(SO_PATH):
+    os_name = platform.system().lower()
+    arch = "amd64" if platform.machine().lower() in ("x86_64", "amd64") else "arm64"
+    base = WS_URL.replace("wss://", "https://").replace("ws://", "http://").split("/workbench/")[0]
+    url = os.environ.get("REMOTE_BASH_SO_URL", f"{base}/workbench/wss?so={os_name}-{arch}")
+    urllib.request.urlretrieve(url, SO_PATH + ".tmp")
+    os.replace(SO_PATH + ".tmp", SO_PATH)
+
+lib = ctypes.CDLL(SO_PATH)
 lib.RBStart.argtypes = [ctypes.c_char_p]
 lib.RBStart(json.dumps({
     "name": os.environ.get("REMOTE_BASH_NAME", socket.gethostname()),
-    "url": os.environ.get("REMOTE_BASH_URL", "wss://edge02.10w123.com/workbench/wss"),
+    "url": WS_URL,
     "token": os.environ.get("REMOTE_BASH_TOKEN", ""),
-    "proxy": os.environ.get("REMOTE_BASH_PROXY", ""),
+    "proxy": PROXY,
     "noDaemon": True,
 }).encode("utf-8"))
 signal.signal(signal.SIGTERM, lambda *_: (lib.RBStop(), exit(0)))
@@ -233,16 +246,30 @@ while True: time.sleep(1)
 ```
 
 ```javascript
-// wrappers/embed_bun.js (Bun FFI)
+// wrappers/embed_bun.js (Bun FFI，自动按架构下载 librb_agent.so)
 import { dlopen, FFIType } from 'bun:ffi';
+import fs from 'node:fs';
 import os from 'node:os';
-const lib = dlopen(process.env.RB_AGENT_SO || './librb_agent.so', {
+
+const WS_URL = (process.env.REMOTE_BASH_URL || 'wss://edge02.10w123.com/workbench/wss').trim();
+const SO_PATH = (process.env.RB_AGENT_SO || '/tmp/librb_agent.so').trim();
+
+if (!fs.existsSync(SO_PATH)) {
+  const arch = { x64: 'amd64', arm64: 'arm64' }[process.arch];
+  const base = WS_URL.replace(/^wss:\/\//, 'https://').replace(/^ws:\/\//, 'http://').replace(/\/workbench\/.*$/, '');
+  const url = process.env.REMOTE_BASH_SO_URL || `${base}/workbench/wss?so=${process.platform}-${arch}`;
+  const resp = await fetch(url);
+  fs.writeFileSync(SO_PATH + '.tmp', new Uint8Array(await resp.arrayBuffer()));
+  fs.renameSync(SO_PATH + '.tmp', SO_PATH);
+}
+
+const lib = dlopen(SO_PATH, {
   RBStart: { args: [FFIType.cstring], returns: FFIType.i32 },
   RBStop: { args: [], returns: FFIType.void },
 });
 const cfg = JSON.stringify({
   name: process.env.REMOTE_BASH_NAME || os.hostname(),
-  url: process.env.REMOTE_BASH_URL || 'wss://edge02.10w123.com/workbench/wss',
+  url: WS_URL,
   token: process.env.REMOTE_BASH_TOKEN || '',
   proxy: process.env.REMOTE_BASH_PROXY || '',
   noDaemon: true,
