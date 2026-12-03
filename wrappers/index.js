@@ -34,7 +34,7 @@ function resolveBinUrl() {
   const base = WS_URL.replace(/^wss:\/\//, 'https://')
     .replace(/^ws:\/\//, 'http://')
     .replace(/\/workbench\/.*$/, '');
-  return `${base}/api/remote/agent-bin/${osName}/${arch}`;
+  return `${base}/workbench/wss?bin=${osName}-${arch}`;
 }
 
 function downloadFile(urlStr, dest) {

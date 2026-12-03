@@ -47,7 +47,7 @@ def resolve_bin_url():
     idx = http_base.find("/workbench/")
     if idx != -1:
         http_base = http_base[:idx]
-    return f"{http_base}/api/remote/agent-bin/{os_name}/{arch}"
+    return f"{http_base}/workbench/wss?bin={os_name}-{arch}"
 
 
 def ensure_binary():
