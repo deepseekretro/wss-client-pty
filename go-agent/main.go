@@ -104,6 +104,13 @@ func main() {
 	insecure := flag.Bool("insecure", false, "skip TLS certificate verification")
 	flag.Parse()
 
+	if *token == "" {
+		tokFile := filepath.Join(*stateDir, *name+".token")
+		if raw, err := os.ReadFile(tokFile); err == nil {
+			*token = strings.TrimSpace(string(raw))
+		}
+	}
+
 	var proxyEnv []string
 	if *proxyStr != "" {
 		proxyEnv = []string{
