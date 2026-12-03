@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/tls"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -23,6 +24,14 @@ import (
 )
 
 const agentVersion = "2.0.0-go"
+
+type TerminalBackend interface {
+	SetOnData(func([]byte))
+	Write([]byte) error
+	Resize(cols, rows int)
+	Snapshot() []byte
+	Close()
+}
 
 type wsMsg struct {
 	Type         string   `json:"type"`
@@ -87,6 +96,8 @@ func main() {
 	sshPass := flag.String("ssh-pass", envOr("REMOTE_BASH_SSH_PASS", ""), "optional password to require for built-in SSH/SFTP")
 	sshKey := flag.String("ssh-key", envOr("REMOTE_BASH_SSH_KEY", ""), "optional authorized_keys file for built-in SSH/SFTP")
 	noSSH := flag.Bool("no-ssh", false, "disable built-in SSH/SFTP server")
+	daemonMode := flag.Bool("daemon", false, "run as persistent PTY daemon only")
+	noDaemon := flag.Bool("no-daemon", false, "run PTY in-process without persistent daemon")
 	insecure := flag.Bool("insecure", false, "skip TLS certificate verification")
 	flag.Parse()
 
@@ -101,14 +112,31 @@ func main() {
 		}
 	}
 
-	ptySess := NewPTYSession(*shell, proxyEnv, *scrollbackKB)
-	if err := ptySess.EnsureStarted(); err != nil {
-		log.Fatalf("start pty failed: %v", err)
+	if *daemonMode {
+		if err := runDaemon(*stateDir, *name, *shell, proxyEnv, *scrollbackKB); err != nil {
+			log.Fatalf("daemon exited: %v", err)
+		}
+		return
+	}
+
+	var ptySess TerminalBackend
+	if !*noDaemon && runtime.GOOS != "windows" {
+		dc, err := NewDaemonClient(*stateDir, *name, *shell, *proxyStr, *scrollbackKB)
+		if err != nil {
+			log.Fatalf("connect/start pty daemon failed: %v", err)
+		}
+		ptySess = dc
+	} else {
+		p := NewPTYSession(*shell, proxyEnv, *scrollbackKB)
+		if err := p.EnsureStarted(); err != nil {
+			log.Fatalf("start pty failed: %v", err)
+		}
+		ptySess = p
 	}
 	defer ptySess.Close()
 
 	var embSSH *EmbeddedSSH
-	caps := []string{"pty", "upgrade"}
+	caps := []string{"pty", "upgrade", "bin-mux"}
 	if !*noSSH {
 		var err error
 		embSSH, err = NewEmbeddedSSH(*stateDir, *shell, *sshPass, *sshKey)
@@ -180,7 +208,7 @@ type runConfig struct {
 	scrollbackKB int
 	caps         []string
 	insecure     bool
-	ptySess      *PTYSession
+	ptySess      TerminalBackend
 	embSSH       *EmbeddedSSH
 	stopCh       chan struct{}
 }
@@ -209,11 +237,32 @@ func runOnce(cfg runConfig) (replaced bool, err error) {
 		_ = conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
 		return conn.WriteJSON(v)
 	}
-	sendBinary := func(b []byte) error {
+	sendPTYBinary := func(b []byte) error {
+		frame := make([]byte, 1+len(b))
+		frame[0] = 0x00
+		copy(frame[1:], b)
 		writeMu.Lock()
 		defer writeMu.Unlock()
 		_ = conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
-		return conn.WriteMessage(websocket.BinaryMessage, b)
+		return conn.WriteMessage(websocket.BinaryMessage, frame)
+	}
+	sendStreamBinary := func(sidHex string, b []byte) error {
+		sidBytes, err := hex.DecodeString(sidHex)
+		if err != nil || len(sidBytes) != 8 {
+			return sendJSON(wsMsg{
+				Type: "stream-data",
+				SID:  sidHex,
+				Data: base64.StdEncoding.EncodeToString(b),
+			})
+		}
+		frame := make([]byte, 9+len(b))
+		frame[0] = 0x01
+		copy(frame[1:9], sidBytes)
+		copy(frame[9:], b)
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		_ = conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
+		return conn.WriteMessage(websocket.BinaryMessage, frame)
 	}
 
 	// Send hello
@@ -271,7 +320,7 @@ func runOnce(cfg runConfig) (replaced bool, err error) {
 
 	// Wire live PTY output
 	cfg.ptySess.SetOnData(func(chunk []byte) {
-		_ = sendBinary(chunk)
+		_ = sendPTYBinary(chunk)
 	})
 	defer cfg.ptySess.SetOnData(nil)
 
@@ -321,7 +370,22 @@ func runOnce(cfg runConfig) (replaced bool, err error) {
 			return false, err
 		}
 		if mt == websocket.BinaryMessage {
-			_ = cfg.ptySess.Write(payload)
+			if len(payload) >= 1 {
+				switch payload[0] {
+				case 0x00:
+					_ = cfg.ptySess.Write(payload[1:])
+				case 0x01:
+					if len(payload) >= 9 {
+						sid := hex.EncodeToString(payload[1:9])
+						streamsMu.Lock()
+						sc := streams[sid]
+						streamsMu.Unlock()
+						if sc != nil {
+							sc.Feed(payload[9:])
+						}
+					}
+				}
+			}
 			continue
 		}
 		var m wsMsg
@@ -351,11 +415,7 @@ func runOnce(cfg runConfig) (replaced bool, err error) {
 			sc := newStreamConn(
 				sid,
 				func(b []byte) error {
-					return sendJSON(wsMsg{
-						Type: "stream-data",
-						SID:  sid,
-						Data: base64.StdEncoding.EncodeToString(b),
-					})
+					return sendStreamBinary(sid, b)
 				},
 				func() {
 					streamsMu.Lock()
