@@ -5,7 +5,8 @@ package main
 import "runtime"
 
 type SysMetrics struct {
-	CPUCount    int     `json:"cpuCount,omitempty"`
+	Env         string  `json:"env,omitempty"`
+	CPUCount    float64 `json:"cpuCount,omitempty"`
 	Load1       float64 `json:"load1,omitempty"`
 	MemTotalMB  uint64  `json:"memTotalMB,omitempty"`
 	MemUsedMB   uint64  `json:"memUsedMB,omitempty"`
@@ -17,5 +18,8 @@ type SysMetrics struct {
 }
 
 func collectMetrics() *SysMetrics {
-	return &SysMetrics{CPUCount: runtime.NumCPU()}
+	return &SysMetrics{
+		Env:      "host",
+		CPUCount: float64(runtime.NumCPU()),
+	}
 }
