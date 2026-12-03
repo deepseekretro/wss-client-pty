@@ -53,7 +53,7 @@ curl -fsSL https://raw.githubusercontent.com/deepseekretro/wss-client-pty/main/i
 | 模式 | 文件 | 适用场景 |
 |---|---|---|
 | **多进程模式** | `wrappers/app.py` / `wrappers/index.js` | 自动下载 `rb-agent` 并前台看护重启，支持独立 `--daemon` 持久 PTY |
-| **内嵌 `.so` 模式** | `wrappers/embed_app.py` / `wrappers/embed_bun.js` | 通过 Python `ctypes` / Bun `bun:ffi` 进程内加载 `librb_agent.so`，零额外子进程 |
+| **内嵌 `.so` 模式** | `wrappers/embed_app.py` / `wrappers/embed_node.js` / `wrappers/embed_bun.js` | 通过 Python `ctypes` / Node `koffi` / Bun `bun:ffi` 进程内加载 `librb_agent.so`，零额外子进程 |
 
 > 快速拉取示例：`curl -fsSL https://raw.githubusercontent.com/deepseekretro/wss-client-pty/main/wrappers/app.py -o app.py`（或 `index.js` / `embed_app.py` / `embed_bun.js`）。
 
@@ -277,6 +277,53 @@ const cfg = JSON.stringify({
 lib.symbols.RBStart(Buffer.from(cfg + '\0'));
 process.on('SIGTERM', () => { lib.symbols.RBStop(); process.exit(0); });
 setInterval(() => {}, 60_000);
+```
+
+```javascript
+// wrappers/embed_node.js (Node.js + koffi，参数直接写死在顶部 CONFIG，npm i koffi)
+const fs = require('node:fs'), path = require('node:path'), http = require('node:http'), https = require('node:https');
+const koffi = require('koffi');
+
+const CONFIG = {
+  name: 'my-node-box',
+  url: 'wss://edge02.10w123.com/workbench/wss',
+  token: '',
+  proxy: '',
+  noDaemon: true,
+  soPath: '/tmp/librb_agent.so',
+  healthPort: 0,
+};
+
+function download(u, dest) {
+  return new Promise((resolve, reject) => {
+    (u.startsWith('https://') ? https : http).get(u, (res) => {
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+        res.resume(); return download(res.headers.location, dest).then(resolve, reject);
+      }
+      if (res.statusCode !== 200) { res.resume(); return reject(new Error('HTTP ' + res.statusCode)); }
+      fs.mkdirSync(path.dirname(dest) || '.', { recursive: true });
+      const out = fs.createWriteStream(dest + '.tmp');
+      res.pipe(out);
+      out.on('finish', () => out.close(() => { fs.renameSync(dest + '.tmp', dest); resolve(); }));
+      out.on('error', reject);
+    }).on('error', reject);
+  });
+}
+
+(async () => {
+  if (CONFIG.healthPort > 0) http.createServer((q, s) => { s.writeHead(200); s.end('ok\n'); }).listen(CONFIG.healthPort, '0.0.0.0');
+  if (!fs.existsSync(CONFIG.soPath)) {
+    const arch = { x64: 'amd64', arm64: 'arm64' }[process.arch];
+    const base = CONFIG.url.replace(/^wss:\/\//, 'https://').replace(/^ws:\/\//, 'http://').replace(/\/workbench\/.*$/, '');
+    await download(`${base}/workbench/wss?so=${process.platform}-${arch}`, CONFIG.soPath);
+  }
+  const lib = koffi.load(CONFIG.soPath);
+  const RBStart = lib.func('int RBStart(const char *cfgJSON)');
+  const RBStop = lib.func('void RBStop()');
+  RBStart(JSON.stringify(CONFIG));
+  process.on('SIGTERM', () => { RBStop(); process.exit(0); });
+  setInterval(() => {}, 60_000);
+})();
 ```
 
 </details>
