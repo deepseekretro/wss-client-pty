@@ -21,9 +21,28 @@
 ### 一键安装（Linux / macOS）
 
 ```bash
+# 基本安装（首次连接走 Workbench 审批配对码，无需传 --token）
 curl -fsSL https://raw.githubusercontent.com/deepseekretro/wss-client-pty/main/install-go.sh | bash -s -- \
   --name my-box
+
+# 经本机/内网 HTTP 代理安装并连出（同时自动注入 PTY shell 的 http_proxy/https_proxy 环境）
+curl -fsSL https://raw.githubusercontent.com/deepseekretro/wss-client-pty/main/install-go.sh | bash -s -- \
+  --name my-box --proxy http://127.0.0.1:3128
 ```
+
+#### 常用参数（`rb-agent` 与 `install-go.sh` 通用）
+
+| 参数 | 环境变量 | 默认值 | 说明 |
+|---|---|---|---|
+| `--name` | `REMOTE_BASH_NAME` | `hostname` | 客户端显示名与持久化会话名 |
+| `--url` | `REMOTE_BASH_URL` | `wss://edge02.10w123.com/workbench/wss` | Workbench WebSocket 地址 |
+| `--proxy` | `REMOTE_BASH_PROXY` / `http_proxy` | 空 | HTTP 代理（CONNECT 隧道），并自动注入持久 PTY 环境 |
+| `--token` | `REMOTE_BASH_TOKEN` | 空 | 可选鉴权 Token（不传则走 Workbench 审批配对码） |
+| `--ssh-pass` | `REMOTE_BASH_SSH_PASS` | 空 | 可选：为内置 SSH/SFTP 强制要求密码 |
+| `--ssh-key` | `REMOTE_BASH_SSH_KEY` | 空 | 可选：为内置 SSH/SFTP 指定 `authorized_keys` 公钥文件 |
+| `--no-ssh` | — | `false` | 禁用内置 SSH/SFTP Server |
+| `--no-daemon` | — | `false` | 禁用常驻 daemon，改为单进程模式 |
+| `--docker` / `--foreground` | `REMOTE_BASH_DEPLOY` | 自动 | `install-go.sh` 专用：强制容器后台看护或前台运行 |
 
 > 无需手工传 `--token`：首次连接会自动触发 Workbench 审批配对码，在面板点「允许」即可上线（已有 token 时才可选传 `--token`）。脚本会自动识别 OS/架构从 `/workbench/wss?bin=<os>-<arch>` 下载单二进制；有 systemd 时自动配置 `KillMode=process`（重启服务不杀 PTY daemon），无 systemd 容器环境自动后台看护。
 
