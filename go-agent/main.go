@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -408,7 +410,11 @@ func runOnce(cfg runConfig) (replaced bool, err error) {
 		case "bye":
 			return false, fmt.Errorf("server bye")
 		case "stream-open":
-			if cfg.embSSH == nil || m.SID == "" {
+			if m.SID == "" {
+				continue
+			}
+			isTCP := strings.HasPrefix(m.Target, "tcp:")
+			if !isTCP && cfg.embSSH == nil {
 				okFalse := false
 				_ = sendJSON(wsMsg{Type: "stream-opened", SID: m.SID, OK: &okFalse, Error: "ssh disabled"})
 				continue
@@ -429,9 +435,30 @@ func runOnce(cfg runConfig) (replaced bool, err error) {
 			streamsMu.Lock()
 			streams[sid] = sc
 			streamsMu.Unlock()
-			okTrue := true
-			_ = sendJSON(wsMsg{Type: "stream-opened", SID: sid, OK: &okTrue})
-			go cfg.embSSH.HandleConn(sc)
+			if isTCP {
+				targetAddr := strings.TrimPrefix(m.Target, "tcp:")
+				go func() {
+					remote, err := net.DialTimeout("tcp", targetAddr, 10*time.Second)
+					if err != nil {
+						okFalse := false
+						_ = sendJSON(wsMsg{Type: "stream-opened", SID: sid, OK: &okFalse, Error: err.Error()})
+						_ = sc.Close()
+						return
+					}
+					okTrue := true
+					_ = sendJSON(wsMsg{Type: "stream-opened", SID: sid, OK: &okTrue})
+					go func() {
+						_, _ = io.Copy(remote, sc)
+						_ = remote.Close()
+					}()
+					_, _ = io.Copy(sc, remote)
+					_ = sc.Close()
+				}()
+			} else {
+				okTrue := true
+				_ = sendJSON(wsMsg{Type: "stream-opened", SID: sid, OK: &okTrue})
+				go cfg.embSSH.HandleConn(sc)
+			}
 
 		case "stream-data":
 			if m.SID == "" || m.Data == "" {

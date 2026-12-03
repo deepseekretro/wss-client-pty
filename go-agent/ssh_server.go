@@ -169,16 +169,54 @@ func (s *EmbeddedSSH) HandleConn(conn net.Conn) {
 	go ssh.DiscardRequests(reqs)
 
 	for newChannel := range chans {
-		if newChannel.ChannelType() != "session" {
+		switch newChannel.ChannelType() {
+		case "session":
+			ch, requests, err := newChannel.Accept()
+			if err != nil {
+				continue
+			}
+			go s.handleSession(ch, requests)
+		case "direct-tcpip":
+			go s.handleDirectTCPIP(newChannel)
+		default:
 			_ = newChannel.Reject(ssh.UnknownChannelType, "unsupported channel type")
-			continue
 		}
-		ch, requests, err := newChannel.Accept()
-		if err != nil {
-			continue
-		}
-		go s.handleSession(ch, requests)
 	}
+}
+
+type directTCPIPPayload struct {
+	Host       string
+	Port       uint32
+	OriginHost string
+	OriginPort uint32
+}
+
+func (s *EmbeddedSSH) handleDirectTCPIP(newChannel ssh.NewChannel) {
+	var p directTCPIPPayload
+	if err := ssh.Unmarshal(newChannel.ExtraData(), &p); err != nil {
+		_ = newChannel.Reject(ssh.ConnectionFailed, "invalid direct-tcpip payload")
+		return
+	}
+	dest := net.JoinHostPort(p.Host, fmt.Sprintf("%d", p.Port))
+	remote, err := net.DialTimeout("tcp", dest, 10*time.Second)
+	if err != nil {
+		_ = newChannel.Reject(ssh.ConnectionFailed, err.Error())
+		return
+	}
+	ch, reqs, err := newChannel.Accept()
+	if err != nil {
+		_ = remote.Close()
+		return
+	}
+	go ssh.DiscardRequests(reqs)
+	go func() {
+		_, _ = io.Copy(remote, ch)
+		_ = remote.Close()
+	}()
+	go func() {
+		_, _ = io.Copy(ch, remote)
+		_ = ch.Close()
+	}()
 }
 
 func (s *EmbeddedSSH) handleSession(ch ssh.Channel, in <-chan *ssh.Request) {
