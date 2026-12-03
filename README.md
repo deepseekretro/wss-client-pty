@@ -283,19 +283,40 @@ setInterval(() => {}, 60_000);
 
 ### 使用内置 SSH / SFTP / 端口转发
 
-客户端上线后，Workbench 左侧 Remote Bash 卡片会自动显示环境标签（`docker`/`vps`）、`SSH:<port>` 徽章和实时资源指标，**右键卡片**即可一键复制命令或管理映射：
+> **远端 Agent 机器上不需要执行任何命令、不需要装 `sshd`/`frpc`、也不监听任何端口**——只要 `rb-agent` 在线，所有连接都从 **Workbench 服务端本机** 或 **你自己的外部电脑** 发起。
+>
+> 客户端上线后，Workbench 左侧 Remote Bash 卡片会自动显示环境标签（`docker`/`vps`）、`SSH:<sshPort>` 徽章和实时资源指标，**右键卡片**即可一键复制命令或管理映射。
+
+#### 1. 在 Workbench 服务端本机执行（最常用，直接连 `127.0.0.1:<sshPort>`）
 
 ```bash
-# 在 Workbench 服务端本机直连（fs-ssh 文件浏览器也会自动发现此端口）
+# 直接 SSH 登录到远端 Agent（Workbench 文件浏览器也会自动发现此端口，无需 frpc）
 ssh -p <sshPort> root@127.0.0.1
+
+# 直接 SFTP 上传 / 下载远端 Agent 文件
 sftp -P <sshPort> root@127.0.0.1
 
-# 开启 SOCKS5 代理或本地端口转发
+# 在 Workbench 本机开 1080 SOCKS5 代理（出口走远端 Agent 网络）
 ssh -N -D 1080 -p <sshPort> root@127.0.0.1
-ssh -N -L 8080:127.0.0.1:8080 -p <sshPort> root@127.0.0.1
 
-# 远程机器经 WSS 代理直连（需 websocat）
+# 把远端 Agent 的 8080 服务映射到 Workbench 本机 8080
+ssh -N -L 8080:127.0.0.1:8080 -p <sshPort> root@127.0.0.1
+```
+
+#### 2. 在任意外部电脑（如本地笔记本）执行（经公网 WSS 代理）
+
+```bash
+# 需本机安装 websocat，直接穿透公网 WSS 连到远端 Agent
 ssh -o ProxyCommand="websocat -b wss://edge02.10w123.com/workbench/ssh-ws/<clientId>?token=<VIEWER_TOKEN>" root@dummy
+```
+
+#### 3. 通过 Workbench HTTP API 动态添加任意 TCP 反向映射（在 Workbench 服务端或浏览器右键菜单操作）
+
+```bash
+# 把远端 Agent 的 127.0.0.1:8080 映射到 Workbench 本机端口（localPort 可省略自动分配）
+curl -X POST http://127.0.0.1:8060/api/remote/clients/<clientId>/forwards \
+  -H 'Content-Type: application/json' \
+  -d '{"target":"127.0.0.1:8080","localPort":25001}'
 ```
 
 ### 从源码构建
