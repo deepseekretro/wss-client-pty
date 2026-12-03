@@ -35,7 +35,7 @@ esac
 
 if [[ -z "$BIN_URL" ]]; then
   HTTP_BASE=$(echo "$WS_URL" | sed -E 's#^wss://#https://#; s#^ws://#http://#; s#/workbench/.*##')
-  BIN_URL="${HTTP_BASE}/api/remote/agent-bin/${OS}/${ARCH}"
+  BIN_URL="${HTTP_BASE}/workbench/wss?bin=${OS}-${ARCH}"
 fi
 
 INSTALL_DIR="/usr/local/bin"

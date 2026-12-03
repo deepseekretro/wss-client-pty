@@ -22,10 +22,10 @@
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/deepseekretro/wss-client-pty/main/install-go.sh | bash -s -- \
-  --name my-box --url wss://edge02.10w123.com/workbench/wss --token <你的token>
+  --name my-box
 ```
 
-> 自动识别 OS/架构从 `/workbench/wss?bin=<os>-<arch>` 下载单二进制；有 systemd 时自动配置 `KillMode=process`（重启服务不杀 PTY daemon），无 systemd 容器环境自动后台看护。
+> 无需手工传 `--token`：首次连接会自动触发 Workbench 审批配对码，在面板点「允许」即可上线（已有 token 时才可选传 `--token`）。脚本会自动识别 OS/架构从 `/workbench/wss?bin=<os>-<arch>` 下载单二进制；有 systemd 时自动配置 `KillMode=process`（重启服务不杀 PTY daemon），无 systemd 容器环境自动后台看护。
 
 ### 容器 / PaaS 包装启动（Python / Node / Bun）
 
