@@ -1,5 +1,70 @@
 # wss-client-pty
 
+将任意 Linux / macOS / Windows 机器或无 root Docker 容器接入 Workbench 的远程终端、SSH、SFTP 与 TCP 隧道网关。
+
+> **v2.0 现已推出 Go 语言重写版（`go-agent` / `rb-agent`）**，单二进制零依赖，与旧版 Python 客户端 100% 共存于同一个 Workbench 面板。旧版 Python 文档保留在本页尾部。
+
+---
+
+## 新版 Go 客户端（v2.0 推荐）
+
+### 核心特性
+- **单二进制、零依赖、跨平台**：支持 Linux (`amd64`/`arm64`)、macOS (`arm64`/`amd64`)、Windows (`amd64`)，容器内 **0 个监听端口**（纯出站 WSS 连接）。
+- **持久 PTY 会话（`--daemon` + Unix Socket）**：默认由独立常驻 daemon 持有 PTY，网络断连、`rb-agent` 进程重启或远程热升级均不中断运行中的任务，重连后自动回放屏幕历史。
+- **内置 SSH + SFTP Server**：无需在远端安装 `openssh-server` 或 `frpc`，无需 root 权限；支持标准 `ssh`、`sftp`、`scp` 以及 Workbench 文件浏览器自动直连。
+- **原始二进制多路复用（`bin-mux`）**：同一条 WebSocket 上并发复用 1 条持久 PTY 流 + N 条 SSH/SFTP/TCP 逻辑流，零 base64 膨胀。
+- **端口转发 & 任意 TCP 反向映射**：支持 `ssh -L` / `ssh -D`（SOCKS5）以及通过 Workbench API 动态将远端服务端口映射回服务端。
+- **容器感知系统指标**：自动识别 `docker` / `lxc` / `vps` 环境，优先读取 cgroup v2/v1 CPU 与内存配额，随心跳实时上报至 Workbench 面板。
+- **远程热升级**：支持从 Workbench 右键菜单或 API 下发二进制地址原地替换重启。
+- **多进程 & 内嵌 `.so` 双模式**：既可独立运行，也可编译为 `c-shared` 动态库（`librb_agent.so`）由 Python `ctypes` / Bun `bun:ffi` 进程内直接加载。
+
+### 一键安装（Linux / macOS）
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/deepseekretro/wss-client-pty/main/install-go.sh | bash -s -- \
+  --name my-box --url wss://edge02.10w123.com/workbench/wss --token <你的token>
+```
+
+> 自动识别 OS/架构从 `/workbench/wss?bin=<os>-<arch>` 下载单二进制；有 systemd 时自动配置 `KillMode=process`（重启服务不杀 PTY daemon），无 systemd 容器环境自动后台看护。
+
+### 容器 / PaaS 包装启动（Python / Node / Bun）
+
+在要求标准入口文件且主进程不能退出的容器平台，可直接使用 [`wrappers/`](./wrappers/) 目录下的零依赖脚本（设置 `PORT` / `HEALTH_PORT` 时自动开启 HTTP 200 健康检查）：
+
+| 模式 | 文件 | 适用场景 |
+|---|---|---|
+| **多进程模式** | `wrappers/app.py` / `wrappers/index.js` | 自动下载 `rb-agent` 并前台看护重启，支持独立 `--daemon` 持久 PTY |
+| **内嵌 `.so` 模式** | `wrappers/embed_app.py` / `wrappers/embed_bun.js` | 通过 Python `ctypes` / Bun `bun:ffi` 进程内加载 `librb_agent.so`，零额外子进程 |
+
+### 使用内置 SSH / SFTP / 端口转发
+
+客户端上线后，Workbench 左侧 Remote Bash 卡片会自动显示环境标签（`docker`/`vps`）、`SSH:<port>` 徽章和实时资源指标，**右键卡片**即可一键复制命令或管理映射：
+
+```bash
+# 在 Workbench 服务端本机直连（fs-ssh 文件浏览器也会自动发现此端口）
+ssh -p <sshPort> root@127.0.0.1
+sftp -P <sshPort> root@127.0.0.1
+
+# 开启 SOCKS5 代理或本地端口转发
+ssh -N -D 1080 -p <sshPort> root@127.0.0.1
+ssh -N -L 8080:127.0.0.1:8080 -p <sshPort> root@127.0.0.1
+
+# 远程机器经 WSS 代理直连（需 websocat）
+ssh -o ProxyCommand="websocat -b wss://edge02.10w123.com/workbench/ssh-ws/<clientId>?token=<VIEWER_TOKEN>" root@dummy
+```
+
+### 从源码构建
+
+```bash
+cd go-agent
+./build.sh ./dist               # 交叉编译 Linux / macOS / Windows 单二进制
+./build-so.sh ./librb_agent.so  # 编译 c-shared 动态库（供 Python/Bun 内嵌加载）
+```
+
+---
+
+## 旧版 Python 客户端（v1.x 归档）
+
 把**任意一台机器(Windows / macOS / Linux)的 tty 终端**挂到 message-hub workbench 的远程终端面板，浏览器里就能列出并控制它——类似远程 shell / 反向终端。
 
 ```
