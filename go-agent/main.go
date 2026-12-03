@@ -76,7 +76,23 @@ func envOr(key, fallback string) string {
 	return fallback
 }
 
-func main() {
+type AgentOptions struct {
+	Name         string `json:"name"`
+	URL          string `json:"url"`
+	Token        string `json:"token"`
+	Proxy        string `json:"proxy"`
+	Heartbeat    int    `json:"heartbeat"`
+	ScrollbackKB int    `json:"scrollback"`
+	Shell        string `json:"shell"`
+	StateDir     string `json:"stateDir"`
+	SSHPass      string `json:"sshPass"`
+	SSHKey       string `json:"sshKey"`
+	NoSSH        bool   `json:"noSSH"`
+	NoDaemon     bool   `json:"noDaemon"`
+	Insecure     bool   `json:"insecure"`
+}
+
+func StartAgent(opts AgentOptions, stopCh chan struct{}) error {
 	hostname, _ := os.Hostname()
 	if hostname == "" {
 		hostname = "unknown"
@@ -84,6 +100,115 @@ func main() {
 	curUser := ""
 	if u, err := user.Current(); err == nil {
 		curUser = u.Username
+	}
+	homeDir, _ := os.UserHomeDir()
+	if opts.StateDir == "" {
+		opts.StateDir = envOr("REMOTE_BASH_STATE", filepath.Join(homeDir, ".remote-bash"))
+	}
+	if opts.Name == "" {
+		opts.Name = envOr("REMOTE_BASH_NAME", hostname)
+	}
+	if opts.URL == "" {
+		opts.URL = envOr("REMOTE_BASH_URL", "wss://edge02.10w123.com/workbench/wss")
+	}
+	if opts.Heartbeat <= 0 {
+		opts.Heartbeat = 15
+	}
+	if opts.ScrollbackKB <= 0 {
+		opts.ScrollbackKB = 4096
+	}
+	if opts.Token == "" {
+		tokFile := filepath.Join(opts.StateDir, opts.Name+".token")
+		if raw, err := os.ReadFile(tokFile); err == nil {
+			opts.Token = strings.TrimSpace(string(raw))
+		}
+	}
+
+	var proxyEnv []string
+	if opts.Proxy != "" {
+		proxyEnv = []string{
+			"http_proxy=" + opts.Proxy,
+			"https_proxy=" + opts.Proxy,
+			"HTTP_PROXY=" + opts.Proxy,
+			"HTTPS_PROXY=" + opts.Proxy,
+			"NO_PROXY=localhost,127.0.0.1,::1",
+		}
+	}
+
+	var ptySess TerminalBackend
+	if !opts.NoDaemon && runtime.GOOS != "windows" {
+		dc, err := NewDaemonClient(opts.StateDir, opts.Name, opts.Shell, opts.Proxy, opts.ScrollbackKB)
+		if err != nil {
+			return fmt.Errorf("connect/start pty daemon failed: %w", err)
+		}
+		ptySess = dc
+	} else {
+		p := NewPTYSession(opts.Shell, proxyEnv, opts.ScrollbackKB)
+		if err := p.EnsureStarted(); err != nil {
+			return fmt.Errorf("start pty failed: %w", err)
+		}
+		ptySess = p
+	}
+	defer ptySess.Close()
+
+	var embSSH *EmbeddedSSH
+	caps := []string{"pty", "upgrade", "bin-mux"}
+	if !opts.NoSSH {
+		var err error
+		embSSH, err = NewEmbeddedSSH(opts.StateDir, opts.Shell, opts.SSHPass, opts.SSHKey)
+		if err != nil {
+			return fmt.Errorf("init embedded ssh failed: %w", err)
+		}
+		caps = append(caps, "ssh", "sftp", "tunnel")
+	}
+
+	backoff := 2 * time.Second
+	for {
+		select {
+		case <-stopCh:
+			return nil
+		default:
+		}
+
+		replaced, err := runOnce(runConfig{
+			name:         opts.Name,
+			host:         hostname,
+			user:         curUser,
+			wsURL:        opts.URL,
+			token:        opts.Token,
+			proxyStr:     opts.Proxy,
+			heartbeat:    opts.Heartbeat,
+			scrollbackKB: opts.ScrollbackKB,
+			caps:         caps,
+			insecure:     opts.Insecure,
+			ptySess:      ptySess,
+			embSSH:       embSSH,
+			stopCh:       stopCh,
+		})
+		if replaced {
+			log.Printf("[agent] replaced by another instance, exiting")
+			return nil
+		}
+		if err != nil {
+			log.Printf("[agent] disconnected: %v (retrying in %v)", err, backoff)
+		}
+
+		select {
+		case <-stopCh:
+			return nil
+		case <-time.After(backoff):
+		}
+		backoff *= 2
+		if backoff > 30*time.Second {
+			backoff = 30 * time.Second
+		}
+	}
+}
+
+func main() {
+	hostname, _ := os.Hostname()
+	if hostname == "" {
+		hostname = "unknown"
 	}
 	homeDir, _ := os.UserHomeDir()
 	defaultState := envOr("REMOTE_BASH_STATE", filepath.Join(homeDir, ".remote-bash"))
@@ -104,56 +229,21 @@ func main() {
 	insecure := flag.Bool("insecure", false, "skip TLS certificate verification")
 	flag.Parse()
 
-	if *token == "" {
-		tokFile := filepath.Join(*stateDir, *name+".token")
-		if raw, err := os.ReadFile(tokFile); err == nil {
-			*token = strings.TrimSpace(string(raw))
-		}
-	}
-
-	var proxyEnv []string
-	if *proxyStr != "" {
-		proxyEnv = []string{
-			"http_proxy=" + *proxyStr,
-			"https_proxy=" + *proxyStr,
-			"HTTP_PROXY=" + *proxyStr,
-			"HTTPS_PROXY=" + *proxyStr,
-			"NO_PROXY=localhost,127.0.0.1,::1",
-		}
-	}
-
 	if *daemonMode {
+		var proxyEnv []string
+		if *proxyStr != "" {
+			proxyEnv = []string{
+				"http_proxy=" + *proxyStr,
+				"https_proxy=" + *proxyStr,
+				"HTTP_PROXY=" + *proxyStr,
+				"HTTPS_PROXY=" + *proxyStr,
+				"NO_PROXY=localhost,127.0.0.1,::1",
+			}
+		}
 		if err := runDaemon(*stateDir, *name, *shell, proxyEnv, *scrollbackKB); err != nil {
 			log.Fatalf("daemon exited: %v", err)
 		}
 		return
-	}
-
-	var ptySess TerminalBackend
-	if !*noDaemon && runtime.GOOS != "windows" {
-		dc, err := NewDaemonClient(*stateDir, *name, *shell, *proxyStr, *scrollbackKB)
-		if err != nil {
-			log.Fatalf("connect/start pty daemon failed: %v", err)
-		}
-		ptySess = dc
-	} else {
-		p := NewPTYSession(*shell, proxyEnv, *scrollbackKB)
-		if err := p.EnsureStarted(); err != nil {
-			log.Fatalf("start pty failed: %v", err)
-		}
-		ptySess = p
-	}
-	defer ptySess.Close()
-
-	var embSSH *EmbeddedSSH
-	caps := []string{"pty", "upgrade", "bin-mux"}
-	if !*noSSH {
-		var err error
-		embSSH, err = NewEmbeddedSSH(*stateDir, *shell, *sshPass, *sshKey)
-		if err != nil {
-			log.Fatalf("init embedded ssh failed: %v", err)
-		}
-		caps = append(caps, "ssh", "sftp", "tunnel")
 	}
 
 	sigCh := make(chan os.Signal, 1)
@@ -164,46 +254,22 @@ func main() {
 		close(stopCh)
 	}()
 
-	backoff := 2 * time.Second
-	for {
-		select {
-		case <-stopCh:
-			return
-		default:
-		}
-
-		replaced, err := runOnce(runConfig{
-			name:         *name,
-			host:         hostname,
-			user:         curUser,
-			wsURL:        *wsURL,
-			token:        *token,
-			proxyStr:     *proxyStr,
-			heartbeat:    *heartbeat,
-			scrollbackKB: *scrollbackKB,
-			caps:         caps,
-			insecure:     *insecure,
-			ptySess:      ptySess,
-			embSSH:       embSSH,
-			stopCh:       stopCh,
-		})
-		if replaced {
-			log.Printf("[agent] replaced by another instance, exiting")
-			return
-		}
-		if err != nil {
-			log.Printf("[agent] disconnected: %v (retrying in %v)", err, backoff)
-		}
-
-		select {
-		case <-stopCh:
-			return
-		case <-time.After(backoff):
-		}
-		backoff *= 2
-		if backoff > 30*time.Second {
-			backoff = 30 * time.Second
-		}
+	if err := StartAgent(AgentOptions{
+		Name:         *name,
+		URL:          *wsURL,
+		Token:        *token,
+		Proxy:        *proxyStr,
+		Heartbeat:    *heartbeat,
+		ScrollbackKB: *scrollbackKB,
+		Shell:        *shell,
+		StateDir:     *stateDir,
+		SSHPass:      *sshPass,
+		SSHKey:       *sshKey,
+		NoSSH:        *noSSH,
+		NoDaemon:     *noDaemon,
+		Insecure:     *insecure,
+	}, stopCh); err != nil {
+		log.Fatal(err)
 	}
 }
 
