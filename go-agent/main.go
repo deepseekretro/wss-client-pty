@@ -61,9 +61,10 @@ type wsMsg struct {
 	Code         string   `json:"code,omitempty"`
 	ID           string   `json:"id,omitempty"`
 	SSHPort      int      `json:"sshPort,omitempty"`
-	URL          string   `json:"url,omitempty"`
-	SHA256       string   `json:"sha256,omitempty"`
-	Restart      bool     `json:"restart,omitempty"`
+	URL          string      `json:"url,omitempty"`
+	SHA256       string      `json:"sha256,omitempty"`
+	Restart      bool        `json:"restart,omitempty"`
+	Metrics      *SysMetrics `json:"metrics,omitempty"`
 }
 
 func envOr(key, fallback string) string {
@@ -280,6 +281,7 @@ func runOnce(cfg runConfig) (replaced bool, err error) {
 		Token:        cfg.token,
 		Bin:          true,
 		Caps:         cfg.caps,
+		Metrics:      collectMetrics(),
 	}); err != nil {
 		return false, err
 	}
@@ -356,7 +358,7 @@ func runOnce(cfg runConfig) (replaced bool, err error) {
 				_ = conn.Close()
 				return
 			case <-ticker.C:
-				if err := sendJSON(wsMsg{Type: "ping"}); err != nil {
+				if err := sendJSON(wsMsg{Type: "ping", Metrics: collectMetrics()}); err != nil {
 					_ = conn.Close()
 					return
 				}
