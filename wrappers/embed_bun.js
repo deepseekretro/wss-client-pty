@@ -24,7 +24,6 @@ function resolveSoUrl() {
 async function ensureSo() {
   if (fs.existsSync(SO_PATH)) return SO_PATH;
   const url = resolveSoUrl();
-  console.log(`[embed] downloading librb_agent.so from ${url} -> ${SO_PATH}`);
   const resp = await fetch(url);
   if (!resp.ok) throw new Error(`HTTP ${resp.status} downloading ${url}`);
   const buf = new Uint8Array(await resp.arrayBuffer());

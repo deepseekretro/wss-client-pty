@@ -37,7 +37,6 @@ def ensure_so():
     if os.path.isfile(SO_PATH):
         return SO_PATH
     url = resolve_so_url()
-    print(f"[embed] downloading librb_agent.so from {url} -> {SO_PATH}", flush=True)
     tmp = SO_PATH + ".tmp"
     os.makedirs(os.path.dirname(SO_PATH) or ".", exist_ok=True)
     if PROXY:

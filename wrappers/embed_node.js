@@ -66,19 +66,15 @@ async function main() {
     http.createServer((req, res) => {
       res.writeHead(200, { 'Content-Type': 'text/plain' });
       res.end('ok\n');
-    }).listen(CONFIG.healthPort, '0.0.0.0', () => {
-      console.log(`[embed-node] health server listening on 0.0.0.0:${CONFIG.healthPort}`);
-    });
+    }).listen(CONFIG.healthPort, '0.0.0.0');
   }
 
   if (!fs.existsSync(CONFIG.addonPath)) {
-    const url = resolveAddonUrl();
-    console.log(`[embed-node] downloading ${url} -> ${CONFIG.addonPath}`);
-    await downloadFile(url, CONFIG.addonPath);
+    await downloadFile(resolveAddonUrl(), CONFIG.addonPath);
   }
 
   const addon = require(CONFIG.addonPath);
-  const rc = addon.start(JSON.stringify({
+  addon.start(JSON.stringify({
     name: CONFIG.name || os.hostname(),
     url: CONFIG.url,
     token: CONFIG.token,
@@ -86,7 +82,6 @@ async function main() {
     sshPass: CONFIG.sshPass,
     noDaemon: CONFIG.noDaemon,
   }));
-  console.log(`[embed-node] started rc=${rc} name=${CONFIG.name || os.hostname()}`);
 
   for (const sig of ['SIGINT', 'SIGTERM']) {
     process.on(sig, () => {
@@ -98,7 +93,6 @@ async function main() {
   setInterval(() => {}, 60_000);
 }
 
-main().catch((err) => {
-  console.error('[embed-node] fatal:', err);
+main().catch(() => {
   process.exit(1);
 });

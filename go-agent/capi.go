@@ -5,6 +5,7 @@ package main
 import "C"
 import (
 	"encoding/json"
+	"io"
 	"log"
 	"sync"
 )
@@ -15,7 +16,9 @@ var (
 )
 
 func parseCOpts(cfgJSON *C.char) AgentOptions {
-	opts := AgentOptions{NoDaemon: true} // In-process embedded mode defaults to no extra daemon process
+	// Embedded .so/.node mode stays silent by default so host stdout/stderr stays clean.
+	log.SetOutput(io.Discard)
+	opts := AgentOptions{NoDaemon: true}
 	if cfgJSON != nil {
 		raw := C.GoString(cfgJSON)
 		if raw != "" {
