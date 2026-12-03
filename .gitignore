@@ -1,2 +1,5 @@
 __pycache__/
 *.pyc
+
+go-agent/rb-agent
+go-agent/dist/
