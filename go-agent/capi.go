@@ -18,7 +18,7 @@ var (
 func parseCOpts(cfgJSON *C.char) AgentOptions {
 	// Embedded .so/.node mode stays silent by default so host stdout/stderr stays clean.
 	log.SetOutput(io.Discard)
-	opts := AgentOptions{NoDaemon: true}
+	opts := AgentOptions{NoDaemon: true, StateDir: "memory"}
 	if cfgJSON != nil {
 		raw := C.GoString(cfgJSON)
 		if raw != "" {

@@ -136,6 +136,13 @@ func NewEmbeddedSSH(stateDir, shell, sshPass, sshKeyPath string) (*EmbeddedSSH, 
 }
 
 func loadOrCreateHostKey(stateDir string) (ssh.Signer, error) {
+	if stateDir == "" || stateDir == "memory" {
+		_, priv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			return nil, err
+		}
+		return ssh.NewSignerFromKey(priv)
+	}
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		return nil, err
 	}

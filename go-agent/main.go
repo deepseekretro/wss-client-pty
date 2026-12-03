@@ -117,7 +117,7 @@ func StartAgent(opts AgentOptions, stopCh chan struct{}) error {
 	if opts.ScrollbackKB <= 0 {
 		opts.ScrollbackKB = 4096
 	}
-	if opts.Token == "" {
+	if opts.Token == "" && opts.StateDir != "" && opts.StateDir != "memory" {
 		tokFile := filepath.Join(opts.StateDir, opts.Name+".token")
 		if raw, err := os.ReadFile(tokFile); err == nil {
 			opts.Token = strings.TrimSpace(string(raw))
