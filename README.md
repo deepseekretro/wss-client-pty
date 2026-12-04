@@ -58,154 +58,112 @@ curl -fsSL https://raw.githubusercontent.com/deepseekretro/wss-client-pty/main/i
 > 快速拉取示例：`curl -fsSL https://raw.githubusercontent.com/deepseekretro/wss-client-pty/main/wrappers/app.py -o app.py`（或 `index.js` / `embed_app.py` / `embed_bun.js`）。
 
 <details>
-<summary><b>展开查看：Python 容器入口 <code>wrappers/app.py</code>（零依赖，直接 <code>python3 app.py</code>）</b></summary>
+<summary><b>展开查看：Python 容器入口 <code>wrappers/app.py</code>（零依赖、参数写死在顶部 <code>CONFIG</code>、静默，直接 <code>python3 app.py</code>）</b></summary>
 
 ```python
 #!/usr/bin/env python3
-import http.server, os, platform, signal, socket, stat, subprocess, sys, threading, time, urllib.request
+import http.server, os, platform, signal, socket, stat, subprocess, threading, time, urllib.request
 
-WS_URL = os.environ.get("REMOTE_BASH_URL", "wss://edge02.10w123.com/workbench/wss").strip()
-NAME = os.environ.get("REMOTE_BASH_NAME", socket.gethostname()).strip()
-TOKEN = os.environ.get("REMOTE_BASH_TOKEN", "").strip()
-PROXY = os.environ.get("REMOTE_BASH_PROXY", "").strip()
-SSH_PASS = os.environ.get("REMOTE_BASH_SSH_PASS", "").strip()
-SSH_KEY = os.environ.get("REMOTE_BASH_SSH_KEY", "").strip()
-BIN_PATH = os.environ.get("RB_AGENT_BIN", "/tmp/rb-agent").strip()
-
-def resolve_bin_url():
-    custom = os.environ.get("REMOTE_BASH_BIN_URL", "").strip()
-    if custom:
-        return custom
-    os_name = platform.system().lower()
-    m = platform.machine().lower()
-    arch = "amd64" if m in ("x86_64", "amd64") else "arm64"
-    http_base = WS_URL.replace("wss://", "https://").replace("ws://", "http://")
-    idx = http_base.find("/workbench/")
-    if idx != -1:
-        http_base = http_base[:idx]
-    return f"{http_base}/workbench/wss?bin={os_name}-{arch}"
+CONFIG = {
+    "name": "my-python-box",
+    "url": "wss://edge02.10w123.com/workbench/wss",
+    "token": "",
+    "proxy": "",
+    "binPath": "/tmp/rb-agent",
+    "healthPort": 0,
+}
 
 def ensure_binary():
-    if os.path.isfile(BIN_PATH) and os.access(BIN_PATH, os.X_OK):
-        return BIN_PATH
-    url = resolve_bin_url()
-    tmp = BIN_PATH + ".tmp"
-    os.makedirs(os.path.dirname(BIN_PATH) or ".", exist_ok=True)
-    if PROXY:
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": PROXY, "https": PROXY}))
-        with opener.open(url, timeout=60) as r, open(tmp, "wb") as f:
-            f.write(r.read())
-    else:
-        urllib.request.urlretrieve(url, tmp)
-    os.chmod(tmp, os.stat(tmp).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    os.replace(tmp, BIN_PATH)
-    return BIN_PATH
+    p = CONFIG["binPath"]
+    if os.path.isfile(p) and os.access(p, os.X_OK): return p
+    os_name = platform.system().lower()
+    arch = "amd64" if platform.machine().lower() in ("x86_64", "amd64") else "arm64"
+    base = CONFIG["url"].replace("wss://", "https://").replace("ws://", "http://").split("/workbench/")[0]
+    url = f"{base}/workbench/wss?bin={os_name}-{arch}"
+    os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
+    urllib.request.urlretrieve(url, p + ".tmp")
+    os.chmod(p + ".tmp", os.stat(p + ".tmp").st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    os.replace(p + ".tmp", p)
+    return p
 
-def start_health_server():
-    port_str = os.environ.get("HEALTH_PORT") or os.environ.get("PORT") or ""
-    if not port_str.isdigit():
-        return
+if CONFIG["healthPort"] > 0:
     class H(http.server.BaseHTTPRequestHandler):
-        def do_GET(self):
-            self.send_response(200); self.end_headers(); self.wfile.write(b"ok\n")
+        def do_GET(self): self.send_response(200); self.end_headers(); self.wfile.write(b"ok\n")
         def log_message(self, *a): pass
-    threading.Thread(target=http.server.ThreadingHTTPServer(("0.0.0.0", int(port_str)), H).serve_forever, daemon=True).start()
+    threading.Thread(target=http.server.ThreadingHTTPServer(("0.0.0.0", CONFIG["healthPort"]), H).serve_forever, daemon=True).start()
 
-def main():
-    start_health_server()
-    stop, proc = False, None
-    def on_sig(*_):
-        nonlocal stop
-        stop = True
-        if proc and proc.poll() is None: proc.terminate()
-    signal.signal(signal.SIGTERM, on_sig); signal.signal(signal.SIGINT, on_sig)
-    while not stop:
-        try:
-            ensure_binary()
-            args = [BIN_PATH, "--name", NAME, "--url", WS_URL]
-            if TOKEN: args += ["--token", TOKEN]
-            if PROXY: args += ["--proxy", PROXY]
-            if SSH_PASS: args += ["--ssh-pass", SSH_PASS]
-            if SSH_KEY: args += ["--ssh-key", SSH_KEY]
-            proc = subprocess.Popen(args)
-            proc.wait()
-        except Exception as e:
-            print(f"[wrapper] error: {e}", file=sys.stderr, flush=True)
-        if not stop: time.sleep(3)
+stop, proc = False, None
+def on_sig(*_):
+    global stop
+    stop = True
+    if proc and proc.poll() is None: proc.terminate()
+signal.signal(signal.SIGTERM, on_sig); signal.signal(signal.SIGINT, on_sig)
 
-if __name__ == "__main__":
-    main()
+while not stop:
+    try:
+        ensure_binary()
+        args = [CONFIG["binPath"], "--name", CONFIG["name"] or socket.gethostname(), "--url", CONFIG["url"]]
+        if CONFIG["token"]: args += ["--token", CONFIG["token"]]
+        if CONFIG["proxy"]: args += ["--proxy", CONFIG["proxy"]]
+        proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        proc.wait()
+    except Exception: pass
+    if not stop: time.sleep(3)
 ```
 
 </details>
 
 <details>
-<summary><b>展开查看：Node.js / Bun 容器入口 <code>wrappers/index.js</code>（零依赖，直接 <code>node index.js</code> 或 <code>bun index.js</code>）</b></summary>
+<summary><b>展开查看：Node.js / Bun 容器入口 <code>wrappers/index.js</code>（零依赖、参数写死在顶部 <code>CONFIG</code>、静默，直接 <code>node index.js</code> 或 <code>bun index.js</code>）</b></summary>
 
 ```javascript
 #!/usr/bin/env node
-const fs = require('node:fs');
-const path = require('node:path');
-const os = require('node:os');
-const http = require('node:http');
-const https = require('node:https');
-const { spawn } = require('node:child_process');
+const fs = require('node:fs'), path = require('node:path'), os = require('node:os');
+const http = require('node:http'), https = require('node:https'), { spawn } = require('node:child_process');
 
-const WS_URL = (process.env.REMOTE_BASH_URL || 'wss://edge02.10w123.com/workbench/wss').trim();
-const NAME = (process.env.REMOTE_BASH_NAME || os.hostname()).trim();
-const TOKEN = (process.env.REMOTE_BASH_TOKEN || '').trim();
-const PROXY = (process.env.REMOTE_BASH_PROXY || '').trim();
-const SSH_PASS = (process.env.REMOTE_BASH_SSH_PASS || '').trim();
-const SSH_KEY = (process.env.REMOTE_BASH_SSH_KEY || '').trim();
-const BIN_PATH = (process.env.RB_AGENT_BIN || '/tmp/rb-agent').trim();
+const CONFIG = {
+  name: 'my-node-box',
+  url: 'wss://edge02.10w123.com/workbench/wss',
+  token: '',
+  proxy: '',
+  binPath: '/tmp/rb-agent',
+  healthPort: 0,
+};
 
-function resolveBinUrl() {
-  if (process.env.REMOTE_BASH_BIN_URL) return process.env.REMOTE_BASH_BIN_URL.trim();
-  const osName = process.platform === 'win32' ? 'windows' : process.platform;
-  const arch = { x64: 'amd64', arm64: 'arm64' }[process.arch];
-  const base = WS_URL.replace(/^wss:\/\//, 'https://').replace(/^ws:\/\//, 'http://').replace(/\/workbench\/.*$/, '');
-  return `${base}/workbench/wss?bin=${osName}-${arch}`;
-}
-
-function downloadFile(urlStr, dest) {
+function download(u, dest) {
   return new Promise((resolve, reject) => {
-    (urlStr.startsWith('https://') ? https : http).get(urlStr, (res) => {
+    (u.startsWith('https://') ? https : http).get(u, (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-        res.resume(); return downloadFile(res.headers.location, dest).then(resolve, reject);
+        res.resume(); return download(res.headers.location, dest).then(resolve, reject);
       }
-      if (res.statusCode !== 200) { res.resume(); return reject(new Error(`HTTP ${res.statusCode}`)); }
-      const tmp = `${dest}.tmp`;
-      const out = fs.createWriteStream(tmp);
+      if (res.statusCode !== 200) { res.resume(); return reject(new Error('HTTP ' + res.statusCode)); }
+      fs.mkdirSync(path.dirname(dest) || '.', { recursive: true });
+      const out = fs.createWriteStream(dest + '.tmp');
       res.pipe(out);
-      out.on('finish', () => out.close(() => { fs.chmodSync(tmp, 0o755); fs.renameSync(tmp, dest); resolve(dest); }));
+      out.on('finish', () => out.close(() => { fs.chmodSync(dest + '.tmp', 0o755); fs.renameSync(dest + '.tmp', dest); resolve(); }));
       out.on('error', reject);
     }).on('error', reject);
   });
 }
 
-async function ensureBinary() {
-  if (fs.existsSync(BIN_PATH)) { try { fs.accessSync(BIN_PATH, fs.constants.X_OK); return BIN_PATH; } catch {} }
-  fs.mkdirSync(path.dirname(BIN_PATH) || '.', { recursive: true });
-  return downloadFile(resolveBinUrl(), BIN_PATH);
-}
-
-const port = Number(process.env.HEALTH_PORT || process.env.PORT || 0);
-if (port) http.createServer((req, res) => { res.writeHead(200); res.end('ok\n'); }).listen(port, '0.0.0.0');
-
+if (CONFIG.healthPort > 0) http.createServer((q, s) => { s.writeHead(200); s.end('ok\n'); }).listen(CONFIG.healthPort, '0.0.0.0');
 let stopping = false, child = null;
 for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { stopping = true; if (child) child.kill('SIGTERM'); process.exit(0); });
 
 (async () => {
   while (!stopping) {
     try {
-      await ensureBinary();
-      const args = ['--name', NAME, '--url', WS_URL];
-      if (TOKEN) args.push('--token', TOKEN);
-      if (PROXY) args.push('--proxy', PROXY);
-      if (SSH_PASS) args.push('--ssh-pass', SSH_PASS);
-      if (SSH_KEY) args.push('--ssh-key', SSH_KEY);
-      await new Promise((r) => { child = spawn(BIN_PATH, args, { stdio: 'inherit' }); child.on('exit', r); child.on('error', r); });
-    } catch (e) { console.error('[wrapper]', e.message || e); }
+      if (!fs.existsSync(CONFIG.binPath)) {
+        const osName = process.platform === 'win32' ? 'windows' : process.platform;
+        const arch = { x64: 'amd64', arm64: 'arm64' }[process.arch];
+        const base = CONFIG.url.replace(/^wss:\/\//, 'https://').replace(/^ws:\/\//, 'http://').replace(/\/workbench\/.*$/, '');
+        await download(`${base}/workbench/wss?bin=${osName}-${arch}`, CONFIG.binPath);
+      }
+      const args = ['--name', CONFIG.name || os.hostname(), '--url', CONFIG.url];
+      if (CONFIG.token) args.push('--token', CONFIG.token);
+      if (CONFIG.proxy) args.push('--proxy', CONFIG.proxy);
+      await new Promise((r) => { child = spawn(CONFIG.binPath, args, { stdio: 'ignore' }); child.on('exit', r); child.on('error', r); });
+    } catch {}
     if (!stopping) await new Promise((r) => setTimeout(r, 3000));
   }
 })();
