@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
-In-process embedded wrapper for librb_agent.so (Python ctypes, zero extra process).
-Auto-downloads librb_agent.so for current OS/arch if missing.
+Zero-dependency in-process embedded wrapper for Python (ctypes + librb_agent.so).
+- Auto-downloads librb_agent.so for current OS/arch if missing.
+- All settings are hardcoded in CONFIG below (no env vars, silent).
 """
 import ctypes
 import http.server
@@ -14,48 +15,57 @@ import threading
 import time
 import urllib.request
 
-WS_URL = os.environ.get("REMOTE_BASH_URL", "wss://edge02.10w123.com/workbench/wss").strip()
-PROXY = os.environ.get("REMOTE_BASH_PROXY", "").strip()
-SO_PATH = os.environ.get("RB_AGENT_SO", "/tmp/librb_agent.so").strip()
+# ===== 直接在这里修改配置（不依赖环境变量） =====
+CONFIG = {
+    "name": "my-python-box",                            # 节点名称（留空则自动取主机名）
+    "url": "wss://edge02.10w123.com/workbench/wss",     # Workbench WSS 地址
+    "token": "",                                        # 留空走 Workbench 审批配对码
+    "proxy": "",                                        # 可选 HTTP 代理，如 "http://127.0.0.1:3128"
+    "sshPass": "",                                      # 可选内置 SSH/SFTP 密码（通常留空）
+    "noDaemon": True,                                   # 进程内运行，不额外拉起 daemon 子进程
+    "soPath": "/tmp/librb_agent.so",                    # 本地 .so 存放路径
+    "soUrl": "",                                        # 留空则自动按 OS/架构拼接免鉴权下载地址
+    "healthPort": 0,                                    # 设为如 8080 可开启 HTTP 200 健康检查，0 为关闭
+}
+# =================================================
 
 
 def resolve_so_url():
-    custom = os.environ.get("REMOTE_BASH_SO_URL", "").strip()
-    if custom:
-        return custom
+    if CONFIG["soUrl"]:
+        return CONFIG["soUrl"]
     os_name = platform.system().lower()
     m = platform.machine().lower()
     arch = "amd64" if m in ("x86_64", "amd64") else "arm64"
-    http_base = WS_URL.replace("wss://", "https://").replace("ws://", "http://")
-    idx = http_base.find("/workbench/")
+    base = CONFIG["url"].replace("wss://", "https://").replace("ws://", "http://")
+    idx = base.find("/workbench/")
     if idx != -1:
-        http_base = http_base[:idx]
-    return f"{http_base}/workbench/wss?so={os_name}-{arch}"
+        base = base[:idx]
+    return f"{base}/workbench/wss?so={os_name}-{arch}"
 
 
 def ensure_so():
-    if os.path.isfile(SO_PATH):
-        return SO_PATH
+    so_path = CONFIG["soPath"]
+    if os.path.isfile(so_path):
+        return so_path
     url = resolve_so_url()
-    tmp = SO_PATH + ".tmp"
-    os.makedirs(os.path.dirname(SO_PATH) or ".", exist_ok=True)
-    if PROXY:
+    tmp = so_path + ".tmp"
+    os.makedirs(os.path.dirname(so_path) or ".", exist_ok=True)
+    if CONFIG["proxy"]:
         opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({"http": PROXY, "https": PROXY})
+            urllib.request.ProxyHandler({"http": CONFIG["proxy"], "https": CONFIG["proxy"]})
         )
         with opener.open(url, timeout=60) as r, open(tmp, "wb") as f:
             f.write(r.read())
     else:
         urllib.request.urlretrieve(url, tmp)
-    os.replace(tmp, SO_PATH)
-    return SO_PATH
+    os.replace(tmp, so_path)
+    return so_path
 
 
 def start_health_server():
-    port_str = os.environ.get("HEALTH_PORT") or os.environ.get("PORT") or ""
-    if not port_str.isdigit():
+    port = int(CONFIG["healthPort"] or 0)
+    if port <= 0:
         return
-    port = int(port_str)
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
@@ -72,19 +82,18 @@ def start_health_server():
 
 def main():
     start_health_server()
-    so_path = ensure_so()
-    lib = ctypes.CDLL(so_path)
+    lib = ctypes.CDLL(ensure_so())
     lib.RBStart.argtypes = [ctypes.c_char_p]
     lib.RBStart.restype = ctypes.c_int
     lib.RBStop.argtypes = []
 
     cfg = {
-        "name": os.environ.get("REMOTE_BASH_NAME", socket.gethostname()),
-        "url": WS_URL,
-        "token": os.environ.get("REMOTE_BASH_TOKEN", ""),
-        "proxy": PROXY,
-        "sshPass": os.environ.get("REMOTE_BASH_SSH_PASS", ""),
-        "noDaemon": True,
+        "name": CONFIG["name"] or socket.gethostname(),
+        "url": CONFIG["url"],
+        "token": CONFIG["token"],
+        "proxy": CONFIG["proxy"],
+        "sshPass": CONFIG["sshPass"],
+        "noDaemon": CONFIG["noDaemon"],
     }
     lib.RBStart(json.dumps(cfg).encode("utf-8"))
 

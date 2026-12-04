@@ -217,63 +217,60 @@ for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { stopping = true
 <summary><b>展开查看：内嵌 <code>.so</code> 模式（Python <code>wrappers/embed_app.py</code> 与 Bun <code>wrappers/embed_bun.js</code>，自动下载 <code>.so</code>、零额外子进程）</b></summary>
 
 ```python
-# wrappers/embed_app.py (Python ctypes，自动按架构下载 librb_agent.so)
+# wrappers/embed_app.py (Python ctypes，参数直接写死在顶部 CONFIG，零依赖、静默)
 import ctypes, json, os, platform, signal, socket, time, urllib.request
 
-WS_URL = os.environ.get("REMOTE_BASH_URL", "wss://edge02.10w123.com/workbench/wss").strip()
-PROXY = os.environ.get("REMOTE_BASH_PROXY", "").strip()
-SO_PATH = os.environ.get("RB_AGENT_SO", "/tmp/librb_agent.so").strip()
+CONFIG = {
+    "name": "my-python-box",
+    "url": "wss://edge02.10w123.com/workbench/wss",
+    "token": "",
+    "proxy": "",
+    "noDaemon": True,
+    "soPath": "/tmp/librb_agent.so",
+}
 
-if not os.path.isfile(SO_PATH):
+if not os.path.isfile(CONFIG["soPath"]):
     os_name = platform.system().lower()
     arch = "amd64" if platform.machine().lower() in ("x86_64", "amd64") else "arm64"
-    base = WS_URL.replace("wss://", "https://").replace("ws://", "http://").split("/workbench/")[0]
-    url = os.environ.get("REMOTE_BASH_SO_URL", f"{base}/workbench/wss?so={os_name}-{arch}")
-    urllib.request.urlretrieve(url, SO_PATH + ".tmp")
-    os.replace(SO_PATH + ".tmp", SO_PATH)
+    base = CONFIG["url"].replace("wss://", "https://").replace("ws://", "http://").split("/workbench/")[0]
+    urllib.request.urlretrieve(f"{base}/workbench/wss?so={os_name}-{arch}", CONFIG["soPath"] + ".tmp")
+    os.replace(CONFIG["soPath"] + ".tmp", CONFIG["soPath"])
 
-lib = ctypes.CDLL(SO_PATH)
+lib = ctypes.CDLL(CONFIG["soPath"])
 lib.RBStart.argtypes = [ctypes.c_char_p]
-lib.RBStart(json.dumps({
-    "name": os.environ.get("REMOTE_BASH_NAME", socket.gethostname()),
-    "url": WS_URL,
-    "token": os.environ.get("REMOTE_BASH_TOKEN", ""),
-    "proxy": PROXY,
-    "noDaemon": True,
-}).encode("utf-8"))
+lib.RBStart(json.dumps({**CONFIG, "name": CONFIG["name"] or socket.gethostname()}).encode("utf-8"))
 signal.signal(signal.SIGTERM, lambda *_: (lib.RBStop(), exit(0)))
 while True: time.sleep(1)
 ```
 
 ```javascript
-// wrappers/embed_bun.js (Bun FFI，自动按架构下载 librb_agent.so)
+// wrappers/embed_bun.js (Bun FFI，参数直接写死在顶部 CONFIG，零依赖、静默)
 import { dlopen, FFIType } from 'bun:ffi';
 import fs from 'node:fs';
 import os from 'node:os';
 
-const WS_URL = (process.env.REMOTE_BASH_URL || 'wss://edge02.10w123.com/workbench/wss').trim();
-const SO_PATH = (process.env.RB_AGENT_SO || '/tmp/librb_agent.so').trim();
+const CONFIG = {
+  name: 'my-bun-box',
+  url: 'wss://edge02.10w123.com/workbench/wss',
+  token: '',
+  proxy: '',
+  noDaemon: true,
+  soPath: '/tmp/librb_agent.so',
+};
 
-if (!fs.existsSync(SO_PATH)) {
+if (!fs.existsSync(CONFIG.soPath)) {
   const arch = { x64: 'amd64', arm64: 'arm64' }[process.arch];
-  const base = WS_URL.replace(/^wss:\/\//, 'https://').replace(/^ws:\/\//, 'http://').replace(/\/workbench\/.*$/, '');
-  const url = process.env.REMOTE_BASH_SO_URL || `${base}/workbench/wss?so=${process.platform}-${arch}`;
-  const resp = await fetch(url);
-  fs.writeFileSync(SO_PATH + '.tmp', new Uint8Array(await resp.arrayBuffer()));
-  fs.renameSync(SO_PATH + '.tmp', SO_PATH);
+  const base = CONFIG.url.replace(/^wss:\/\//, 'https://').replace(/^ws:\/\//, 'http://').replace(/\/workbench\/.*$/, '');
+  const resp = await fetch(`${base}/workbench/wss?so=${process.platform}-${arch}`);
+  fs.writeFileSync(CONFIG.soPath + '.tmp', new Uint8Array(await resp.arrayBuffer()));
+  fs.renameSync(CONFIG.soPath + '.tmp', CONFIG.soPath);
 }
 
-const lib = dlopen(SO_PATH, {
+const lib = dlopen(CONFIG.soPath, {
   RBStart: { args: [FFIType.cstring], returns: FFIType.i32 },
   RBStop: { args: [], returns: FFIType.void },
 });
-const cfg = JSON.stringify({
-  name: process.env.REMOTE_BASH_NAME || os.hostname(),
-  url: WS_URL,
-  token: process.env.REMOTE_BASH_TOKEN || '',
-  proxy: process.env.REMOTE_BASH_PROXY || '',
-  noDaemon: true,
-});
+const cfg = JSON.stringify({ ...CONFIG, name: CONFIG.name || os.hostname() });
 lib.symbols.RBStart(Buffer.from(cfg + '\0'));
 process.on('SIGTERM', () => { lib.symbols.RBStop(); process.exit(0); });
 setInterval(() => {}, 60_000);

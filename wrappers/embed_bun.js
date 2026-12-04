@@ -1,43 +1,53 @@
 #!/usr/bin/env bun
 /**
- * In-process embedded wrapper for librb_agent.so (Bun FFI, zero extra process).
- * Auto-downloads librb_agent.so for current OS/arch if missing.
+ * Zero-dependency in-process embedded wrapper for Bun (bun:ffi + librb_agent.so).
+ * - Auto-downloads librb_agent.so for current OS/arch if missing.
+ * - All settings are hardcoded in CONFIG below (no env vars, silent).
  */
 import { dlopen, FFIType } from 'bun:ffi';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-const WS_URL = (process.env.REMOTE_BASH_URL || 'wss://edge02.10w123.com/workbench/wss').trim();
-const SO_PATH = (process.env.RB_AGENT_SO || '/tmp/librb_agent.so').trim();
+// ===== 直接在这里修改配置（不依赖环境变量） =====
+const CONFIG = {
+  name: 'my-bun-box',                               // 节点名称（留空则自动取主机名）
+  url: 'wss://edge02.10w123.com/workbench/wss',     // Workbench WSS 地址
+  token: '',                                        // 留空走 Workbench 审批配对码
+  proxy: '',                                        // 可选 HTTP 代理，如 'http://127.0.0.1:3128'
+  sshPass: '',                                      // 可选内置 SSH/SFTP 密码（通常留空）
+  noDaemon: true,                                   // 进程内运行，不额外拉起 daemon 子进程
+  soPath: '/tmp/librb_agent.so',                    // 本地 .so 存放路径
+  soUrl: '',                                        // 留空则自动按 OS/架构拼接免鉴权下载地址
+  healthPort: 0,                                    // 设为如 8080 可开启 HTTP 200 健康检查，0 为关闭
+};
+// =================================================
 
 function resolveSoUrl() {
-  if (process.env.REMOTE_BASH_SO_URL) return process.env.REMOTE_BASH_SO_URL.trim();
-  const osName = process.platform;
+  if (CONFIG.soUrl) return CONFIG.soUrl;
   const arch = { x64: 'amd64', arm64: 'arm64' }[process.arch];
-  const base = WS_URL.replace(/^wss:\/\//, 'https://')
+  const base = CONFIG.url
+    .replace(/^wss:\/\//, 'https://')
     .replace(/^ws:\/\//, 'http://')
     .replace(/\/workbench\/.*$/, '');
-  return `${base}/workbench/wss?so=${osName}-${arch}`;
+  return `${base}/workbench/wss?so=${process.platform}-${arch}`;
 }
 
 async function ensureSo() {
-  if (fs.existsSync(SO_PATH)) return SO_PATH;
-  const url = resolveSoUrl();
-  const resp = await fetch(url);
-  if (!resp.ok) throw new Error(`HTTP ${resp.status} downloading ${url}`);
+  if (fs.existsSync(CONFIG.soPath)) return CONFIG.soPath;
+  const resp = await fetch(resolveSoUrl());
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
   const buf = new Uint8Array(await resp.arrayBuffer());
-  fs.mkdirSync(path.dirname(SO_PATH) || '.', { recursive: true });
-  const tmp = `${SO_PATH}.tmp`;
+  fs.mkdirSync(path.dirname(CONFIG.soPath) || '.', { recursive: true });
+  const tmp = `${CONFIG.soPath}.tmp`;
   fs.writeFileSync(tmp, buf);
-  fs.renameSync(tmp, SO_PATH);
-  return SO_PATH;
+  fs.renameSync(tmp, CONFIG.soPath);
+  return CONFIG.soPath;
 }
 
-const port = Number(process.env.HEALTH_PORT || process.env.PORT || 0);
-if (port) {
+if (CONFIG.healthPort > 0) {
   Bun.serve({
-    port,
+    port: CONFIG.healthPort,
     fetch() {
       return new Response('ok\n');
     },
@@ -51,12 +61,12 @@ const lib = dlopen(soPath, {
 });
 
 const cfg = JSON.stringify({
-  name: process.env.REMOTE_BASH_NAME || os.hostname(),
-  url: WS_URL,
-  token: process.env.REMOTE_BASH_TOKEN || '',
-  proxy: process.env.REMOTE_BASH_PROXY || '',
-  sshPass: process.env.REMOTE_BASH_SSH_PASS || '',
-  noDaemon: true,
+  name: CONFIG.name || os.hostname(),
+  url: CONFIG.url,
+  token: CONFIG.token,
+  proxy: CONFIG.proxy,
+  sshPass: CONFIG.sshPass,
+  noDaemon: CONFIG.noDaemon,
 });
 
 lib.symbols.RBStart(Buffer.from(cfg + '\0'));
