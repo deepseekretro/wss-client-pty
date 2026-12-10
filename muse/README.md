@@ -54,33 +54,27 @@ tail -f /home/hatch/workspace/rb-agent/rb-agent.log
 
 ---
 
-## 一键诊断与安装配置 cloudflared（curl）
+## 一键诊断与全自动安装配置 cloudflared（curl）
 
-[`setup-cloudflared.sh`](./setup-cloudflared.sh) 会自动探测当前沙箱环境：
-- 沙箱 DNS 是否支持 SRV（决定是否启用 `dns-stub.py` + `resolv.fixed`）
-- 直连 `edge:7844` 是否被拦截（决定是否启用 `relay.py`）
-- IPv4/IPv6 代理对 7844 的 `CONNECT + TLS 1.3` 透传能力
-- 双方式保活状态（方式 1：60s `~/hooks/` watchdog；方式 2：高频 `rb-agent-watch.sh` 联动恢复）
-
-并在安装时按需生成无 `systemd` 的 `run-tunnel.sh` 与自动补齐缺失的保活配置。
+[`setup-cloudflared.sh`](./setup-cloudflared.sh) 会自动探测当前沙箱环境（DNS SRV、直连 `edge:7844`、IPv4/IPv6 代理透传、三项保活状态），传入 Cloudflare Dashboard 复制的 Tunnel Token（`--token`）即可**自动解码生成 `credentials.json`（`0600`）和 `config.yml`**，零手动配置。
 
 ### 仅诊断环境（只读，不改机）
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/deepseekretro/wss-client-pty/main/muse/setup-cloudflared.sh \
-  | bash -s -- --diagnose
+curl -fsSL https://raw.githubusercontent.com/deepseekretro/wss-client-pty/main/muse/setup-cloudflared.sh   | bash -s -- --diagnose
 ```
 
-### 自动诊断 + 安装配置（含双保活）并启动
+### 全自动配置 + 安装（含双保活 + VM 写日志保活）并启动
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/deepseekretro/wss-client-pty/main/muse/setup-cloudflared.sh \
-  | bash -s -- --public-url https://your-domain.example.com/ --start
+curl -fsSL https://raw.githubusercontent.com/deepseekretro/wss-client-pty/main/muse/setup-cloudflared.sh   | bash -s --       --token '<Cloudflare_Tunnel_Token>'       --origin http://127.0.0.1:8080       --public-url https://muse-03.10w123.com/       --start
 ```
 
 常用参数：
-- `--diagnose`：仅检测并输出推荐模式、可用代理与双保活状态，不修改文件
-- `--public-url <url>`：可选公网探活地址（写入 60s watchdog，连续失败 ≥120s 自动重启 tunnel）
-- `--start`：安装配置完成后立即执行 `run-tunnel.sh` 启动隧道（需已有 `~/workspace/cloudflared/config/config.yml` 与 `credentials.json`）
-- `--no-keepalive`：跳过自动补齐 `~/hooks/` 双保活
+- `--token <eyJ...>`：Cloudflare Tunnel Token（也可用环境变量 `CF_TUNNEL_TOKEN`），自动解码生成 `credentials.json` 与 `config.yml`
+- `--origin <url>`：本地源站地址（默认 `http://127.0.0.1:8080`）
+- `--public-url <url>`：可选公网探活地址（连续失败 ≥120s 自动重启 tunnel）
+- `--diagnose`：仅检测并输出推荐模式、可用代理与保活状态，不修改文件
+- `--start`：安装配置完成后立即执行 `run-tunnel.sh` 启动隧道
+- `--no-keepalive`：跳过自动补齐 `~/hooks/` 与 `vm-keepalive`
 - `--cf-dir <path>`：自定义 cloudflared 安装目录（默认 `/home/hatch/workspace/cloudflared`）

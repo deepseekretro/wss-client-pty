@@ -18,6 +18,7 @@ CFG_DIR="$CF_DIR/config"
 BIN_PATH="$CF_DIR/bin/cloudflared"
 ORIGIN_URL="http://127.0.0.1:8080"
 PUBLIC_URL=""
+TUNNEL_TOKEN="${CF_TUNNEL_TOKEN:-}"
 DIAGNOSE_ONLY=0
 INSTALL_KEEPALIVE=1
 START_NOW=0
@@ -27,6 +28,7 @@ while [[ $# -gt 0 ]]; do
     --diagnose)     DIAGNOSE_ONLY=1; shift ;;
     --origin)       ORIGIN_URL="$2"; shift 2 ;;
     --public-url)   PUBLIC_URL="$2"; shift 2 ;;
+    --token)        TUNNEL_TOKEN="$2"; shift 2 ;;
     --cf-dir)       CF_DIR="$2"; CFG_DIR="$CF_DIR/config"; BIN_PATH="$CF_DIR/bin/cloudflared"; shift 2 ;;
     --install-hook) INSTALL_KEEPALIVE=1; shift ;;
     --no-keepalive) INSTALL_KEEPALIVE=0; shift ;;
@@ -197,6 +199,30 @@ fi
 
 # ---------- 2. 安装 cloudflared 二进制（如缺失） ----------
 mkdir -p "$CF_DIR/bin" "$CFG_DIR"
+
+# 若传入 --token（Cloudflare Dashboard 复制的 Tunnel Token），自动解码生成 credentials.json + config.yml
+if [[ -n "$TUNNEL_TOKEN" ]]; then
+  python3 - "$TUNNEL_TOKEN" "$CFG_DIR" "$ORIGIN_URL" <<'PY'
+import base64, json, os, sys
+token, cfg_dir, origin = sys.argv[1].strip(), sys.argv[2], sys.argv[3]
+pad = "=" * ((4 - len(token) % 4) % 4)
+raw = json.loads(base64.b64decode(token + pad).decode("utf-8"))
+acct = raw.get("a") or raw.get("AccountTag")
+tid  = raw.get("t") or raw.get("TunnelID")
+sec  = raw.get("s") or raw.get("TunnelSecret")
+if not (acct and tid and sec):
+    raise SystemExit("ERROR: invalid Cloudflare tunnel token (missing a/t/s)")
+cred_path = os.path.join(cfg_dir, "credentials.json")
+with open(cred_path, "w") as f:
+    json.dump({"AccountTag": acct, "TunnelSecret": sec, "TunnelID": tid}, f)
+os.chmod(cred_path, 0o600)
+cfg_path = os.path.join(cfg_dir, "config.yml")
+with open(cfg_path, "w") as f:
+    f.write(f"tunnel: {tid}\ncredentials-file: {cred_path}\ningress:\n  - service: {origin}\n")
+os.chmod(cfg_path, 0o644)
+print(f"[cf-setup] auto-configured tunnel={tid} -> origin={origin}")
+PY
+fi
 if [[ ! -x "$BIN_PATH" ]]; then
   if command -v cloudflared >/dev/null 2>&1; then
     cp "$(command -v cloudflared)" "$BIN_PATH"
