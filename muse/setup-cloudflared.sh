@@ -284,34 +284,85 @@ if [[ "$DO_LOGIN" = "1" || ( -z "$TUNNEL_TOKEN" && ! -f "$CFG_DIR/credentials.js
     log "reusing existing origin cert: $CERT_PATH"
   fi
 
-  log "creating tunnel '$TUNNEL_NAME'..."
-  CREATE_OUT="$(TUNNEL_ORIGIN_CERT="$CERT_PATH" "${PROXY_ENV[@]}" "$BIN_PATH" tunnel --credentials-file "$CFG_DIR/credentials.json" create "$TUNNEL_NAME" 2>&1)"
-  echo "$CREATE_OUT"
-  chmod 600 "$CFG_DIR/credentials.json"
-  TID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["TunnelID"])' "$CFG_DIR/credentials.json")"
+  log "creating tunnel '$TUNNEL_NAME' via Cloudflare API (over proxy ${DIAG_BEST_PROXY:-direct})..."
+  python3 - "$CERT_PATH" "$CFG_DIR" "$TUNNEL_NAME" "$HOSTNAME_FQDN" "$ORIGIN_URL" "${DIAG_BEST_PROXY:-}" <<'PY'
+import base64, json, os, re, secrets, sys, urllib.error, urllib.parse, urllib.request
 
-  if [[ -n "$HOSTNAME_FQDN" ]]; then
-    log "routing DNS $HOSTNAME_FQDN -> tunnel $TID"
-    TUNNEL_ORIGIN_CERT="$CERT_PATH" "${PROXY_ENV[@]}" "$BIN_PATH" tunnel route dns --overwrite-dns "$TID" "$HOSTNAME_FQDN"
-    cat > "$CFG_DIR/config.yml" <<CFGYML
-tunnel: $TID
-credentials-file: $CFG_DIR/credentials.json
-ingress:
-  - hostname: $HOSTNAME_FQDN
-    service: $ORIGIN_URL
-  - service: http_status:404
-CFGYML
-    [[ -z "$PUBLIC_URL" ]] && PUBLIC_URL="https://$HOSTNAME_FQDN/"
-  else
-    cat > "$CFG_DIR/config.yml" <<CFGYML
-tunnel: $TID
-credentials-file: $CFG_DIR/credentials.json
-ingress:
-  - service: $ORIGIN_URL
-CFGYML
-  fi
-  chmod 644 "$CFG_DIR/config.yml"
-  log "auto-configured tunnel=$TID -> origin=$ORIGIN_URL"
+cert_path, cfg_dir, tname, fqdn, origin, proxy = sys.argv[1:7]
+txt = open(cert_path).read()
+m = re.search(r"BEGIN ARGO TUNNEL TOKEN-----\s*(.*?)\s*-----END", txt, re.S)
+if not m:
+    raise SystemExit("ERROR: invalid cert.pem (no ARGO TUNNEL TOKEN block)")
+cert = json.loads(base64.b64decode(m.group(1)).decode())
+acct, zone, token = cert["accountID"], cert["zoneID"], cert["apiToken"]
+
+handlers = [urllib.request.ProxyHandler({"https": proxy, "http": proxy})] if proxy else []
+opener = urllib.request.build_opener(*handlers)
+
+def cf_api(method, path, payload=None):
+    url = f"https://api.cloudflare.com/client/v4{path}"
+    data = json.dumps(payload).encode() if payload is not None else None
+    req = urllib.request.Request(url, data=data, method=method, headers={
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+    })
+    try:
+        with opener.open(req, timeout=15) as r:
+            return json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", "ignore")
+        raise RuntimeError(f"HTTP {e.code} {path}: {body}")
+
+secret_b64 = base64.b64encode(secrets.token_bytes(32)).decode()
+tid = None
+for suffix in ("", "-" + secrets.token_hex(2), "-" + secrets.token_hex(3)):
+    cand_name = f"{tname}{suffix}"
+    try:
+        res = cf_api("POST", f"/accounts/{acct}/cfd_tunnel", {
+            "name": cand_name,
+            "tunnel_secret": secret_b64,
+            "config_src": "local",
+        })
+        if res.get("success"):
+            tid = res["result"]["id"]
+            print(f"[cf-setup] created tunnel name={cand_name} id={tid}")
+            break
+    except RuntimeError as e:
+        if "already have a tunnel with this name" in str(e):
+            continue
+        raise
+
+if not tid:
+    raise SystemExit("ERROR: failed to create tunnel")
+
+cred_path = os.path.join(cfg_dir, "credentials.json")
+with open(cred_path, "w") as f:
+    json.dump({"AccountTag": acct, "TunnelSecret": secret_b64, "TunnelID": tid}, f)
+os.chmod(cred_path, 0o600)
+
+if fqdn:
+    target = f"{tid}.cfargotunnel.com"
+    q = urllib.parse.urlencode({"name": fqdn})
+    existing = cf_api("GET", f"/zones/{zone}/dns_records?{q}").get("result") or []
+    rec_body = {"type": "CNAME", "name": fqdn, "content": target, "proxied": True, "ttl": 1}
+    if existing:
+        rid = existing[0]["id"]
+        cf_api("PUT", f"/zones/{zone}/dns_records/{rid}", rec_body)
+        print(f"[cf-setup] updated DNS CNAME {fqdn} -> {target}")
+    else:
+        cf_api("POST", f"/zones/{zone}/dns_records", rec_body)
+        print(f"[cf-setup] created DNS CNAME {fqdn} -> {target}")
+
+cfg_path = os.path.join(cfg_dir, "config.yml")
+with open(cfg_path, "w") as f:
+    if fqdn:
+        f.write(f"tunnel: {tid}\ncredentials-file: {cred_path}\ningress:\n  - hostname: {fqdn}\n    service: {origin}\n  - service: http_status:404\n")
+    else:
+        f.write(f"tunnel: {tid}\ncredentials-file: {cred_path}\ningress:\n  - service: {origin}\n")
+os.chmod(cfg_path, 0o644)
+print(f"[cf-setup] auto-configured tunnel={tid} -> origin={origin}")
+PY
+  [[ -n "$HOSTNAME_FQDN" && -z "$PUBLIC_URL" ]] && PUBLIC_URL="https://$HOSTNAME_FQDN/"
 fi
 
 # ---------- 3. 按需写入 dns-stub.py ----------
