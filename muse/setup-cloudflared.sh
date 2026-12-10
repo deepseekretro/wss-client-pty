@@ -493,7 +493,7 @@ def connect_via_proxy(edge_ip):
         try:
             fam = socket.AF_INET6 if ":" in host else socket.AF_INET
             up = socket.socket(fam, socket.SOCK_STREAM)
-            up.settimeout(8)
+            up.settimeout(3)
             up.connect((host, PROXY_PORT))
             up.sendall(f"CONNECT {edge_ip}:7844 HTTP/1.1\r\nHost: {edge_ip}:7844\r\n\r\n".encode())
             resp = up.recv(4096)
