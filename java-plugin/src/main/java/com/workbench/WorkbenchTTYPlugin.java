@@ -2,9 +2,11 @@ package com.workbench;
 
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
+import org.bukkit.configuration.file.FileConfiguration;
+import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.plugin.java.JavaPlugin;
 
-import java.net.InetAddress;
+import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -13,6 +15,7 @@ public class WorkbenchTTYPlugin extends JavaPlugin {
     private volatile boolean started = false;
     private volatile String activeName = "";
     private volatile String activeUrl = "";
+    private volatile String configSource = "";
     private volatile String lastError = "";
 
     @Override
@@ -26,8 +29,36 @@ public class WorkbenchTTYPlugin extends JavaPlugin {
         stopAgent();
     }
 
-    private String resolveToken() {
-        String tok = getConfig().getString("token", "");
+    /**
+     * Load config with priority:
+     *   1. <jar-dir>/<jar-basename>.yml  (e.g. plugins/WorkbenchTTY-2.0.0.yml)
+     *   2. <jar-dir>/config.yml          (e.g. plugins/config.yml, right next to the JAR)
+     *   3. plugins/WorkbenchTTY/config.yml (standard Bukkit plugin config)
+     */
+    private FileConfiguration loadEffectiveConfig() {
+        File jarFile = getFile();
+        if (jarFile != null && jarFile.getParentFile() != null) {
+            File dir = jarFile.getParentFile();
+            String jarName = jarFile.getName();
+            String base = jarName.endsWith(".jar") ? jarName.substring(0, jarName.length() - 4) : jarName;
+
+            File sameNameYml = new File(dir, base + ".yml");
+            if (sameNameYml.isFile()) {
+                configSource = sameNameYml.getAbsolutePath();
+                return YamlConfiguration.loadConfiguration(sameNameYml);
+            }
+            File siblingConfig = new File(dir, "config.yml");
+            if (siblingConfig.isFile()) {
+                configSource = siblingConfig.getAbsolutePath();
+                return YamlConfiguration.loadConfiguration(siblingConfig);
+            }
+        }
+        configSource = new File(getDataFolder(), "config.yml").getAbsolutePath();
+        return getConfig();
+    }
+
+    private String resolveToken(FileConfiguration cfg) {
+        String tok = cfg.getString("token", "");
         if (tok != null && !tok.isBlank()) return tok.trim();
         Path tokenFile = getDataFolder().toPath().resolve("token.txt");
         if (Files.exists(tokenFile)) {
@@ -40,43 +71,42 @@ public class WorkbenchTTYPlugin extends JavaPlugin {
         return "";
     }
 
-    private String resolveName() {
-        String name = getConfig().getString("name", "");
+    private String resolveName(FileConfiguration cfg) {
+        String name = cfg.getString("name", "");
         if (name == null || name.isBlank() || "auto".equalsIgnoreCase(name.trim())) {
-            String agentName = getConfig().getString("agent.name", "");
+            String agentName = cfg.getString("agent.name", "");
             if (agentName != null && !agentName.isBlank() && !"auto".equalsIgnoreCase(agentName.trim())) {
                 return agentName.trim();
             }
-            try {
-                return InetAddress.getLocalHost().getHostName();
-            } catch (Exception e) {
-                return "mc-server";
-            }
+            // Empty lets go-agent auto-register as <hostname>-<public-ip>
+            return "";
         }
         return name.trim();
     }
 
-    private String resolveUrl() {
-        String url = getConfig().getString("agent.url", "");
+    private String resolveUrl(FileConfiguration cfg) {
+        String url = cfg.getString("agent.url", "");
         if (url != null && !url.isBlank()) return url.trim();
-        url = getConfig().getString("url", "wss://edge02.10w123.com/workbench/wss");
+        url = cfg.getString("url", "wss://edge02.10w123.com/workbench/wss");
         return (url == null || url.isBlank()) ? "wss://edge02.10w123.com/workbench/wss" : url.trim();
     }
 
     private synchronized void startAgentAsync() {
-        final String name = resolveName();
-        final String url = resolveUrl();
-        final String token = resolveToken();
-        final String soUrl = getConfig().getString("so-url", "");
+        final FileConfiguration cfg = loadEffectiveConfig();
+        final String name = resolveName(cfg);
+        final String url = resolveUrl(cfg);
+        final String token = resolveToken(cfg);
+        final String soUrl = cfg.getString("so-url", "");
         final Path soPath = getDataFolder().toPath().resolve("native").resolve("librb_agent.so");
 
-        this.activeName = name;
+        this.activeName = name.isEmpty() ? "(auto)" : name;
         this.activeUrl = url;
         this.lastError = "";
 
         Thread t = new Thread(() -> {
             try {
-                getLogger().info("[WorkbenchTTY] Loading go-agent JNI (" + RbAgent.detectGoArch() + ") -> " + url + " as " + name);
+                getLogger().info("[WorkbenchTTY] Config: " + configSource);
+                getLogger().info("[WorkbenchTTY] Loading go-agent JNI (" + RbAgent.detectGoArch() + ") -> " + url + " as " + activeName);
                 int rc = RbAgent.startEmbedded(name, url, token, soUrl, soPath, getClassLoader());
                 if (rc == 0) {
                     started = true;
@@ -114,7 +144,7 @@ public class WorkbenchTTYPlugin extends JavaPlugin {
         switch (sub) {
             case "status":
                 sender.sendMessage("[WorkbenchTTY] running=" + started + " name=" + activeName + " url=" + activeUrl
-                    + (lastError.isEmpty() ? "" : " error=" + lastError));
+                    + " cfg=" + configSource + (lastError.isEmpty() ? "" : " error=" + lastError));
                 return true;
             case "reload":
                 reloadConfig();
