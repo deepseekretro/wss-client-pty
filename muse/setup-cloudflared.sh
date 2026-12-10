@@ -59,17 +59,19 @@ result = {
     "sample_edge_ip": "198.41.192.227",
     "keepalive_hook_ok": False,
     "keepalive_fast_link_ok": False,
+    "keepalive_vm_log_ok": False,
 }
 
-# 0. Check keepalive setup (Method 1: hooks watchdog; Method 2: fast rb-agent-watch linkage / vm-keepalive)
+# 0. Check keepalive setup:
+#    Method 1: 60s hooks watchdog
+#    Method 2: fast rb-agent-watch linkage
+#    Method 3: vm-keepalive/keepalive.js (periodic write-log to keep VM awake, like muse-01)
 hook_def = "/home/hatch/hooks/definitions/cloudflared-watch.json"
 hook_sh = "/home/hatch/hooks/scripts/cloudflared-watch.sh"
 if os.path.isfile(hook_def) and os.path.isfile(hook_sh):
     result["keepalive_hook_ok"] = True
-else:
-    # Also accept muse-01 naming
-    if os.path.isfile("/home/hatch/hooks/definitions/muse-stack-watchdog.json"):
-        result["keepalive_hook_ok"] = True
+elif os.path.isfile("/home/hatch/hooks/definitions/muse-stack-watchdog.json"):
+    result["keepalive_hook_ok"] = True
 
 for p in ("/home/hatch/hooks/scripts/rb-agent-watch.sh", "/home/hatch/hooks/scripts/muse-01-watchdog.sh"):
     if os.path.isfile(p):
@@ -79,6 +81,9 @@ for p in ("/home/hatch/hooks/scripts/rb-agent-watch.sh", "/home/hatch/hooks/scri
                 result["keepalive_fast_link_ok"] = True
         except Exception:
             pass
+
+if os.path.isfile("/home/hatch/workspace/vm-keepalive/keepalive.js"):
+    result["keepalive_vm_log_ok"] = True
 
 # 1. Read hatch-egress-proxy from /etc/hosts
 try:
@@ -183,6 +188,7 @@ printf "  推荐模式           : %s\n" "$([ "$DIAG_NEED_DNS_STUB" = 0 ] && [ "
 printf "  选用代理           : %s\n" "${DIAG_BEST_PROXY:-none}"
 printf "  保活方式1 (Hook)   : %s\n" "$([ "$DIAG_KEEPALIVE_HOOK_OK" = 1 ] && echo 'OK (已配置)' || echo 'MISSING (安装时将自动补齐)')"
 printf "  保活方式2 (快联动) : %s\n" "$([ "$DIAG_KEEPALIVE_FAST_LINK_OK" = 1 ] && echo 'OK (已配置)' || echo 'MISSING (安装时将自动补齐)')"
+printf "  VM 保活 (写日志)   : %s\n" "$([ "$DIAG_KEEPALIVE_VM_LOG_OK" = 1 ] && echo 'OK (已配置 vm-keepalive/keepalive.js)' || echo 'MISSING (安装时将自动补齐)')"
 echo "============================================================"
 
 if [[ "$DIAGNOSE_ONLY" = "1" ]]; then
@@ -492,16 +498,76 @@ EOF
 chmod +x "$CF_DIR/run-tunnel.sh"
 log "wrote $CF_DIR/run-tunnel.sh"
 
-# ---------- 6. 保活检查与自动补齐（参考 muse-01 双方式） ----------
+# ---------- 6. 保活检查与自动补齐（参考 muse-01：Hook 巡检 + 快联动 + vm-keepalive 写日志保活 VM） ----------
+if [[ "$INSTALL_KEEPALIVE" = "1" ]]; then
+  # VM 写日志保活（参考 muse-01 ~/workspace/vm-keepalive/keepalive.js）
+  VM_KA_DIR="/home/hatch/workspace/vm-keepalive"
+  if [[ "$DIAG_KEEPALIVE_VM_LOG_OK" = "0" ]]; then
+    mkdir -p "$VM_KA_DIR"
+    cat > "$VM_KA_DIR/keepalive.js" <<'VMKA'
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+
+const RETENTION_MS = 48 * 60 * 60 * 1000;
+const MAX_ENTRIES = 2880;
+const now = new Date();
+const heartbeatPath = path.join(__dirname, "heartbeat.json");
+const logPath = path.join(__dirname, "keepalive.log.jsonl");
+
+const state = {
+  ok: true,
+  at: now.toISOString(),
+  hostname: os.hostname(),
+  pid: process.pid,
+  uptime_seconds: Math.floor(os.uptime()),
+};
+
+function writeAtomic(filePath, content) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmp = filePath + ".tmp-" + process.pid;
+  fs.writeFileSync(tmp, content, "utf8");
+  fs.renameSync(tmp, filePath);
+}
+
+let entries = [];
+try {
+  entries = fs.readFileSync(logPath, "utf8").split("\n").filter(Boolean)
+    .map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+} catch (e) {
+  if (e.code !== "ENOENT") throw e;
+}
+
+const cutoff = now.getTime() - RETENTION_MS;
+entries = entries
+  .filter((i) => Number.isFinite(Date.parse(i.at)) && Date.parse(i.at) >= cutoff)
+  .concat({ at: state.at, event: "keepalive_write_and_execute", ok: true, uptime_seconds: state.uptime_seconds })
+  .slice(-MAX_ENTRIES);
+
+writeAtomic(heartbeatPath, JSON.stringify(state, null, 2) + "\n");
+writeAtomic(logPath, entries.map((i) => JSON.stringify(i)).join("\n") + "\n");
+VMKA
+    /usr/bin/node "$VM_KA_DIR/keepalive.js" >/dev/null 2>&1 || true
+    log "installed VM write-log keepalive: $VM_KA_DIR/keepalive.js"
+  else
+    log "VM write-log keepalive already configured"
+  fi
+fi
+
 if [[ "$INSTALL_KEEPALIVE" = "1" && -d /home/hatch/hooks ]]; then
   mkdir -p /home/hatch/hooks/definitions /home/hatch/hooks/scripts /home/hatch/hooks/state
 
-  # 方式 1：60s Hook Watchdog（带 flock + 可选公网探活）
+  # 方式 1：60s Hook Watchdog（每次执行写 VM 保活日志 + 带 flock + 可选公网探活）
   if [[ "$DIAG_KEEPALIVE_HOOK_OK" = "0" ]]; then
     cat > /home/hatch/hooks/scripts/cloudflared-watch.sh <<HOOKSH
 #!/usr/bin/env bash
 set -euo pipefail
 source "\$HATCH_HOOK_RUNTIME"
+
+# 每次巡检执行一次 VM 写日志保活（参考 muse-01）
+if [[ "\${HATCH_HOOK_DRY_RUN:-0}" != "1" && -f /home/hatch/workspace/vm-keepalive/keepalive.js ]]; then
+  /usr/bin/node /home/hatch/workspace/vm-keepalive/keepalive.js >/dev/null 2>&1 || true
+fi
 
 LOCK=/home/hatch/hooks/state/cloudflared-watch.lock
 mkdir -p /home/hatch/hooks/state
