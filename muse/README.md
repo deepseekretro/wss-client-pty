@@ -51,3 +51,26 @@ pkill -f "rb-agent/embed_node_cli.js" || true
 /home/hatch/workspace/rb-agent/run-agent.sh
 tail -f /home/hatch/workspace/rb-agent/rb-agent.log
 ```
+
+---
+
+## 一键诊断与安装配置 cloudflared（curl）
+
+[](./setup-cloudflared.sh) 会自动探测当前沙箱环境（DNS 是否支持 SRV、直连  是否被拦截、IPv4/IPv6 代理 7844 透传情况），并按需生成无  的 （含  /  / DoH  刷新）。
+
+### 仅诊断环境（只读，不改机）
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/deepseekretro/wss-client-pty/main/muse/setup-cloudflared.sh   | bash -s -- --diagnose
+```
+
+### 自动诊断 + 安装配置并启动
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/deepseekretro/wss-client-pty/main/muse/setup-cloudflared.sh   | bash -s -- --start
+```
+
+常用参数：
+- `--diagnose`：仅检测并输出推荐模式与可用代理，不修改文件
+- `--start`：安装配置完成后立即执行 `run-tunnel.sh` 启动隧道（需已有 `~/workspace/cloudflared/config/config.yml` 与 `credentials.json`）
+- `--cf-dir <path>`：自定义 cloudflared 安装目录（默认 `/home/hatch/workspace/cloudflared`）

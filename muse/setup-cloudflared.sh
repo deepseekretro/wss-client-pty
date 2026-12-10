@@ -1,0 +1,474 @@
+#!/usr/bin/env bash
+# Hatch 沙箱 cloudflared 通用环境诊断 + 无 systemd 自动安装配置脚本
+# 自动探测：
+#   1. 沙箱 DNS 是否支持 SRV（决定是否启用 dns-stub.py + resolv.fixed）
+#   2. 直连 CF edge:7844 是否被拦截（决定是否启用 relay.py）
+#   3. egress 代理 IPv4/IPv6 对 7844 的 CONNECT + TLS 1.3 透传能力
+# 安装结果完全对齐 muse-01（零自定义 systemd unit，~/workspace/cloudflared/run-tunnel.sh + ~/hooks 守护）
+#
+# 用法：
+#   bash setup-cloudflared.sh --diagnose
+#   bash setup-cloudflared.sh --origin http://127.0.0.1:4321 --public-url https://example.com/
+#   bash setup-cloudflared.sh --origin http://127.0.0.1:8080 --install-hook
+
+set -euo pipefail
+
+CF_DIR="/home/hatch/workspace/cloudflared"
+CFG_DIR="$CF_DIR/config"
+BIN_PATH="$CF_DIR/bin/cloudflared"
+ORIGIN_URL="http://127.0.0.1:8080"
+PUBLIC_URL=""
+DIAGNOSE_ONLY=0
+INSTALL_HOOK=0
+START_NOW=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --diagnose)     DIAGNOSE_ONLY=1; shift ;;
+    --origin)       ORIGIN_URL="$2"; shift 2 ;;
+    --public-url)   PUBLIC_URL="$2"; shift 2 ;;
+    --cf-dir)       CF_DIR="$2"; CFG_DIR="$CF_DIR/config"; BIN_PATH="$CF_DIR/bin/cloudflared"; shift 2 ;;
+    --install-hook) INSTALL_HOOK=1; shift ;;
+    --start)        START_NOW=1; shift ;;
+    -h|--help)
+      sed -n '2,15p' "$0"
+      exit 0
+      ;;
+    *) echo "Unknown arg: $1" >&2; exit 2 ;;
+  esac
+done
+
+log() { printf '[cf-setup] %s\n' "$*"; }
+
+# ---------- 1. 环境诊断 ----------
+diagnose() {
+  python3 - <<'PY'
+import json, os, socket, ssl, subprocess, urllib.request
+
+result = {
+    "dns_srv_ok": False,
+    "proxy_v4": "",
+    "proxy_v6": "",
+    "proxy_v4_7844_ok": False,
+    "proxy_v6_7844_ok": False,
+    "direct_7844_tls_ok": False,
+    "best_proxy": "",
+    "need_dns_stub": True,
+    "need_relay": True,
+    "sample_edge_ip": "198.41.192.227",
+}
+
+# 1. Read hatch-egress-proxy from /etc/hosts
+try:
+    with open("/etc/hosts") as f:
+        for line in f:
+            line = line.split("#", 1)[0].strip()
+            if not line:
+                continue
+            parts = line.split()
+            if len(parts) >= 2 and "hatch-egress-proxy" in parts[1:]:
+                ip = parts[0]
+                if ":" in ip and not result["proxy_v6"]:
+                    result["proxy_v6"] = ip
+                elif ":" not in ip and not result["proxy_v4"]:
+                    result["proxy_v4"] = ip
+except Exception:
+    pass
+
+# 2. Test SRV lookup via system DNS
+try:
+    out = subprocess.check_output(
+        ["dig", "+time=2", "+tries=1", "+short", "SRV", "_v2-origintunneld._tcp.argotunnel.com"],
+        stderr=subprocess.DEVNULL, timeout=5
+    ).decode().strip()
+    if "argotunnel.com" in out:
+        result["dns_srv_ok"] = True
+except Exception:
+    pass
+
+# 3. Test direct TLS to CF edge:7844
+try:
+    s = socket.create_connection((result["sample_edge_ip"], 7844), timeout=4)
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    ss = ctx.wrap_socket(s, server_hostname="region1.v2.argotunnel.com")
+    if ss.version():
+        result["direct_7844_tls_ok"] = True
+    ss.close()
+except Exception:
+    pass
+
+# 4. Test proxy CONNECT + TLS to CF edge:7844 on IPv4 & IPv6
+def test_proxy(host):
+    if not host:
+        return False
+    try:
+        fam = socket.AF_INET6 if ":" in host else socket.AF_INET
+        s = socket.socket(fam, socket.SOCK_STREAM)
+        s.settimeout(5)
+        s.connect((host, 3128))
+        target = f"{result['sample_edge_ip']}:7844"
+        s.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode())
+        resp = s.recv(4096)
+        if b"200" not in resp.splitlines()[0]:
+            s.close()
+            return False
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        ss = ctx.wrap_socket(s, server_hostname="region1.v2.argotunnel.com")
+        ok = bool(ss.version())
+        ss.close()
+        return ok
+    except Exception:
+        return False
+
+result["proxy_v4_7844_ok"] = test_proxy(result["proxy_v4"])
+result["proxy_v6_7844_ok"] = test_proxy(result["proxy_v6"])
+
+if result["proxy_v4_7844_ok"]:
+    result["best_proxy"] = f"http://{result['proxy_v4']}:3128"
+elif result["proxy_v6_7844_ok"]:
+    result["best_proxy"] = f"http://[{result['proxy_v6']}]:3128"
+elif result["proxy_v4"]:
+    result["best_proxy"] = f"http://{result['proxy_v4']}:3128"
+
+result["need_dns_stub"] = not result["dns_srv_ok"]
+result["need_relay"] = not result["direct_7844_tls_ok"]
+
+print(json.dumps(result))
+PY
+}
+
+DIAG_JSON="$(diagnose)"
+eval "$(python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+for k, v in d.items():
+    if isinstance(v, bool):
+        print(f"DIAG_{k.upper()}={1 if v else 0}")
+    else:
+        print(f"DIAG_{k.upper()}={v!r}")
+' "$DIAG_JSON")"
+
+echo "================ Hatch cloudflared 环境诊断 ================"
+printf "  DNS SRV 查询       : %s\n" "$([ "$DIAG_DNS_SRV_OK" = 1 ] && echo 'OK (无需 dns-stub)' || echo 'FAIL (需要 dns-stub.py + resolv.fixed)')"
+printf "  直连 edge:7844 TLS : %s\n" "$([ "$DIAG_DIRECT_7844_TLS_OK" = 1 ] && echo 'OK (无需 relay)' || echo 'BLOCKED (需要 relay.py)')"
+printf "  IPv4 代理 (%s) : %s\n" "${DIAG_PROXY_V4:-none}" "$([ "$DIAG_PROXY_V4_7844_OK" = 1 ] && echo 'OK (7844 透传)' || echo 'FAIL')"
+printf "  IPv6 代理 (%s) : %s\n" "${DIAG_PROXY_V6:-none}" "$([ "$DIAG_PROXY_V6_7844_OK" = 1 ] && echo 'OK (7844 透传)' || echo 'FAIL')"
+printf "  推荐模式           : %s\n" "$([ "$DIAG_NEED_DNS_STUB" = 0 ] && [ "$DIAG_NEED_RELAY" = 0 ] && echo 'muse-01 精简模式 (hosts.fixed 直连)' || echo 'muse-02 兼容模式 (dns-stub + relay)')"
+printf "  选用代理           : %s\n" "${DIAG_BEST_PROXY:-none}"
+echo "============================================================"
+
+if [[ "$DIAGNOSE_ONLY" = "1" ]]; then
+  exit 0
+fi
+
+# ---------- 2. 安装 cloudflared 二进制（如缺失） ----------
+mkdir -p "$CF_DIR/bin" "$CFG_DIR"
+if [[ ! -x "$BIN_PATH" ]]; then
+  if command -v cloudflared >/dev/null 2>&1; then
+    cp "$(command -v cloudflared)" "$BIN_PATH"
+    chmod +x "$BIN_PATH"
+    log "copied system cloudflared -> $BIN_PATH"
+  else
+    log "downloading cloudflared linux-amd64 via ${DIAG_BEST_PROXY:-direct}..."
+    PROXY_ARG=()
+    [[ -n "$DIAG_BEST_PROXY" ]] && PROXY_ARG=(--proxy "$DIAG_BEST_PROXY")
+    curl -fsSL "${PROXY_ARG[@]}" \
+      "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64" \
+      -o "$BIN_PATH.tmp"
+    chmod +x "$BIN_PATH.tmp"
+    mv -f "$BIN_PATH.tmp" "$BIN_PATH"
+    log "installed $("$BIN_PATH" --version)"
+  fi
+else
+  log "cloudflared binary already exists: $("$BIN_PATH" --version)"
+fi
+
+# ---------- 3. 按需写入 dns-stub.py ----------
+if [[ "$DIAG_NEED_DNS_STUB" = "1" ]]; then
+  cat > "$CF_DIR/dns-stub.py" <<'PY'
+#!/usr/bin/env python3
+"""Minimal TCP+UDP DNS stub on 127.0.0.1:53 answering SRV for argotunnel.com."""
+import socket, struct, threading
+
+SRV_RECORDS = [
+    (1, 1, 7844, "region1.v2.argotunnel.com"),
+    (2, 1, 7844, "region2.v2.argotunnel.com"),
+]
+
+def encode_name(name):
+    out = b""
+    for label in name.strip(".").split("."):
+        b = label.encode("ascii")
+        out += bytes([len(b)]) + b
+    return out + b"\x00"
+
+def parse_qname(data, offset):
+    labels = []
+    while offset < len(data):
+        ln = data[offset]
+        offset += 1
+        if ln == 0:
+            break
+        labels.append(data[offset:offset+ln].decode("ascii", "ignore"))
+        offset += ln
+    return ".".join(labels).lower(), offset
+
+def build_response(req):
+    if len(req) < 12:
+        return b""
+    tid = req[:2]
+    qname, off = parse_qname(req, 12)
+    if off + 4 > len(req):
+        return b""
+    qtype, qclass = struct.unpack("!HH", req[off:off+4])
+    question = req[12:off+4]
+    answers = b""
+    ancount = 0
+    if qtype == 33 and qname == "_v2-origintunneld._tcp.argotunnel.com":
+        for prio, weight, port, target in SRV_RECORDS:
+            rdata = struct.pack("!HHH", prio, weight, port) + encode_name(target)
+            answers += b"\xc0\x0c" + struct.pack("!HHIH", 33, 1, 60, len(rdata)) + rdata
+            ancount += 1
+    header = tid + struct.pack("!HHHHH", 0x8180, 1, ancount, 0, 0)
+    return header + question + answers
+
+def handle_tcp(conn):
+    try:
+        conn.settimeout(5)
+        hdr = conn.recv(2)
+        if len(hdr) < 2:
+            return
+        ln = struct.unpack("!H", hdr)[0]
+        req = b""
+        while len(req) < ln:
+            chunk = conn.recv(ln - len(req))
+            if not chunk:
+                break
+            req += chunk
+        resp = build_response(req)
+        if resp:
+            conn.sendall(struct.pack("!H", len(resp)) + resp)
+    finally:
+        conn.close()
+
+def serve_tcp():
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.1", 53))
+    s.listen(64)
+    while True:
+        c, _ = s.accept()
+        threading.Thread(target=handle_tcp, args=(c,), daemon=True).start()
+
+def serve_udp():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.1", 53))
+    while True:
+        req, addr = s.recvfrom(4096)
+        resp = build_response(req)
+        if resp:
+            s.sendto(resp, addr)
+
+if __name__ == "__main__":
+    threading.Thread(target=serve_udp, daemon=True).start()
+    serve_tcp()
+PY
+  chmod +x "$CF_DIR/dns-stub.py"
+  log "wrote $CF_DIR/dns-stub.py"
+fi
+
+# ---------- 4. 按需写入 relay.py ----------
+if [[ "$DIAG_NEED_RELAY" = "1" ]]; then
+  cat > "$CF_DIR/relay.py" <<PY
+#!/usr/bin/env python3
+"""TCP relay: 127.0.0.x:7844 -> hatch egress proxy CONNECT -> CF edge:7844."""
+import json, os, socket, threading
+
+CF_DIR = "$CF_DIR"
+MAP_FILE = os.path.join(CF_DIR, "edge-map.json")
+PROXY_HOST = "${DIAG_PROXY_V4:-198.19.0.1}"
+PROXY_PORT = 3128
+
+def pipe(src, dst):
+    try:
+        while True:
+            data = src.recv(32768)
+            if not data:
+                break
+            dst.sendall(data)
+    except Exception:
+        pass
+    finally:
+        try: dst.shutdown(socket.SHUT_WR)
+        except Exception: pass
+
+def handle(client, edge_ip):
+    up = None
+    try:
+        fam = socket.AF_INET6 if ":" in PROXY_HOST else socket.AF_INET
+        up = socket.socket(fam, socket.SOCK_STREAM)
+        up.settimeout(10)
+        up.connect((PROXY_HOST, PROXY_PORT))
+        up.sendall(f"CONNECT {edge_ip}:7844 HTTP/1.1\r\nHost: {edge_ip}:7844\r\n\r\n".encode())
+        resp = up.recv(4096)
+        if b"200" not in resp.splitlines()[0]:
+            client.close(); up.close(); return
+        up.settimeout(None)
+        t1 = threading.Thread(target=pipe, args=(client, up), daemon=True)
+        t2 = threading.Thread(target=pipe, args=(up, client), daemon=True)
+        t1.start(); t2.start(); t1.join(); t2.join()
+    except Exception:
+        pass
+    finally:
+        for s in (client, up):
+            if s:
+                try: s.close()
+                except Exception: pass
+
+def listen_one(local_ip, edge_ip):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind((local_ip, 7844))
+    s.listen(64)
+    while True:
+        c, _ = s.accept()
+        threading.Thread(target=handle, args=(c, edge_ip), daemon=True).start()
+
+if __name__ == "__main__":
+    with open(MAP_FILE) as f:
+        mapping = json.load(f)
+    threads = []
+    for lip, eip in mapping.items():
+        t = threading.Thread(target=listen_one, args=(lip, eip), daemon=True)
+        t.start()
+        threads.append(t)
+    for t in threads:
+        t.join()
+PY
+  chmod +x "$CF_DIR/relay.py"
+  log "wrote $CF_DIR/relay.py (proxy=${DIAG_PROXY_V4:-198.19.0.1}:3128)"
+fi
+
+# ---------- 5. 写入统一入口 run-tunnel.sh（对齐 muse-01） ----------
+cat > "$CF_DIR/run-tunnel.sh" <<EOF
+#!/bin/sh
+# Auto-generated by setup-cloudflared.sh (aligned with muse-01, no systemd).
+set -eu
+CF="$CF_DIR"
+CFG="\$CF/config"
+LOG="\$CFG/cloudflared.log"
+PROXY="${DIAG_BEST_PROXY:-http://198.19.0.1:3128}"
+NEED_DNS_STUB=$DIAG_NEED_DNS_STUB
+NEED_RELAY=$DIAG_NEED_RELAY
+
+if [ ! -f "\$CFG/credentials.json" ]; then
+  echo "tunnel: no credentials file (\$CFG/credentials.json), skipping"
+  exit 0
+fi
+
+# 1. DoH refresh real 198.41.x edge IPs
+python3 - "\$CF" "\$PROXY" "\$NEED_RELAY" <<'PY'
+import json, os, sys, urllib.request
+cf, proxy, need_relay = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({"https": proxy, "http": proxy}))
+
+def doh(name):
+    req = urllib.request.Request(
+        f"https://cloudflare-dns.com/dns-query?name={name}&type=A",
+        headers={"Accept": "application/dns-json"},
+    )
+    with opener.open(req, timeout=8) as r:
+        data = json.loads(r.read().decode())
+    return [a["data"] for a in data.get("Answer", []) if a.get("type") == 1 and a["data"].startswith("198.41.")]
+
+try:
+    r1 = doh("region1.v2.argotunnel.com")[:4]
+    r2 = doh("region2.v2.argotunnel.com")[:4]
+    if not r1 or not r2:
+        raise RuntimeError("empty DoH answer")
+    with open("/etc/hosts") as f:
+        base = f.read()
+    lines = [base.rstrip(), "# cloudflared edge overrides"]
+    if need_relay:
+        mapping = {}
+        idx = 11
+        for ip in r1:
+            lip = f"127.0.0.{idx}"; idx += 1
+            mapping[lip] = ip
+            lines.append(f"{lip} region1.v2.argotunnel.com")
+        for ip in r2:
+            lip = f"127.0.0.{idx}"; idx += 1
+            mapping[lip] = ip
+            lines.append(f"{lip} region2.v2.argotunnel.com")
+        with open(os.path.join(cf, "edge-map.json"), "w") as f:
+            json.dump(mapping, f, indent=2)
+    else:
+        for ip in r1: lines.append(f"{ip} region1.v2.argotunnel.com")
+        for ip in r2: lines.append(f"{ip} region2.v2.argotunnel.com")
+    with open(os.path.join(cf, "hosts.fixed"), "w") as f:
+        f.write("\n".join(lines) + "\n")
+    print(f"tunnel: refreshed edges r1={len(r1)} r2={len(r2)} relay={need_relay}")
+except Exception as e:
+    print(f"tunnel: WARN DoH refresh failed ({e}), keeping existing hosts.fixed")
+PY
+
+if [ "\$NEED_DNS_STUB" = "1" ]; then
+  printf 'nameserver 127.0.0.1\noptions use-vc\noptions timeout:2 attempts:2\n' > "\$CF/resolv.fixed"
+  chmod 644 "\$CF/resolv.fixed"
+  if ! pgrep -f "\$CF/dns-stub.py" >/dev/null 2>&1; then
+    setsid /usr/bin/python3 "\$CF/dns-stub.py" >>"\$CF/dns-stub.log" 2>&1 < /dev/null &
+    sleep 1
+  fi
+fi
+
+if [ "\$NEED_RELAY" = "1" ]; then
+  if ! pgrep -f "\$CF/relay.py" >/dev/null 2>&1; then
+    setsid /usr/bin/python3 "\$CF/relay.py" >>"\$CF/relay.log" 2>&1 < /dev/null &
+    sleep 1
+  fi
+fi
+
+if pgrep -x cloudflared >/dev/null 2>&1; then
+  echo "tunnel: cloudflared already running"
+  exit 0
+fi
+
+export HTTPS_PROXY="\$PROXY" HTTP_PROXY="\$PROXY" https_proxy="\$PROXY" http_proxy="\$PROXY"
+export NO_PROXY="localhost,127.0.0.1,::1" no_proxy="localhost,127.0.0.1,::1"
+export GODEBUG="tlsmlkem=0"
+unset ALL_PROXY all_proxy
+
+if [ "\$NEED_DNS_STUB" = "1" ]; then
+  setsid unshare -m sh -c "
+    mount --bind '\$CF/hosts.fixed' /etc/hosts &&
+    mount --bind '\$CF/resolv.fixed' /etc/resolv.conf &&
+    exec env -u ALL_PROXY -u all_proxy '\$CF/bin/cloudflared' tunnel --protocol http2 --no-prechecks --edge-ip-version 4 --config '\$CFG/config.yml' run
+  " >>"\$LOG" 2>&1 < /dev/null &
+else
+  setsid unshare -m sh -c "
+    mount --bind '\$CF/hosts.fixed' /etc/hosts &&
+    exec env -u ALL_PROXY -u all_proxy '\$CF/bin/cloudflared' tunnel --protocol http2 --no-prechecks --config '\$CFG/config.yml' run
+  " >>"\$LOG" 2>&1 < /dev/null &
+fi
+
+sleep 3
+if pgrep -x cloudflared >/dev/null 2>&1; then
+  echo "tunnel: cloudflared started, see \$LOG"
+else
+  echo "tunnel: ERROR failed to start"
+  tail -n 20 "\$LOG" 2>/dev/null || true
+  exit 1
+fi
+EOF
+chmod +x "$CF_DIR/run-tunnel.sh"
+log "wrote $CF_DIR/run-tunnel.sh"
+
+# ---------- 6. 可选：启动 ----------
+if [[ "$START_NOW" = "1" ]]; then
+  "$CF_DIR/run-tunnel.sh"
+fi
