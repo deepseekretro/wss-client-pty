@@ -1,0 +1,10 @@
+# WorkbenchTTY 2.0.0 (go-agent JNI)
+# Agent name shown in Workbench. Leave empty or "auto" to use hostname.
+name: auto
+# Workbench WebSocket URL.
+url: wss://edge02.10w123.com/workbench/wss
+# Optional auth token. If empty, reads plugins/WorkbenchTTY/token.txt if present.
+token: ""
+# Optional custom download URL for librb_agent.so when not bundled in the JAR.
+# Defaults to <http-base-of-url>/workbench/wss?so=linux-<arch>
+so-url: ""

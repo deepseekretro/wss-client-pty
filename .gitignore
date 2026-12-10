@@ -3,3 +3,8 @@ __pycache__/
 
 go-agent/rb-agent
 go-agent/dist/
+
+java-plugin/build/
+java-plugin/dist/
+java-plugin/lib/
+*.so

@@ -1,0 +1,15 @@
+name: WorkbenchTTY
+version: 2.0.0
+main: com.workbench.WorkbenchTTYPlugin
+api-version: 1.21
+author: deepseekretro
+description: Embedded Go rb-agent (JNI librb_agent.so) for Paper/Spigot servers over Workbench WSS.
+commands:
+  wtty:
+    description: WorkbenchTTY (go-agent JNI) status and control.
+    usage: /wtty <status|restart|reload>
+    permission: workbenchtty.admin
+permissions:
+  workbenchtty.admin:
+    description: Allows managing the WorkbenchTTY go-agent connection.
+    default: op
