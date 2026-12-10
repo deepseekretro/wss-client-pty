@@ -284,8 +284,10 @@ if [[ "$DO_LOGIN" = "1" || ( -z "$TUNNEL_TOKEN" && ! -f "$CFG_DIR/credentials.js
     log "reusing existing origin cert: $CERT_PATH"
   fi
 
-  log "creating tunnel '$TUNNEL_NAME' via Cloudflare API (over proxy ${DIAG_BEST_PROXY:-direct})..."
-  python3 - "$CERT_PATH" "$CFG_DIR" "$TUNNEL_NAME" "$HOSTNAME_FQDN" "$ORIGIN_URL" "${DIAG_BEST_PROXY:-}" <<'PY'
+  API_PROXY="${DIAG_BEST_PROXY:-}"
+  grep -q "hatch-egress-proxy" /etc/hosts 2>/dev/null && API_PROXY="http://hatch-egress-proxy:3128"
+  log "creating tunnel '$TUNNEL_NAME' via Cloudflare API (over proxy ${API_PROXY:-direct})..."
+  python3 - "$CERT_PATH" "$CFG_DIR" "$TUNNEL_NAME" "$HOSTNAME_FQDN" "$ORIGIN_URL" "$API_PROXY" <<'PY'
 import base64, json, os, re, secrets, subprocess, sys, urllib.parse
 
 cert_path, cfg_dir, tname, fqdn, origin, proxy = sys.argv[1:7]
