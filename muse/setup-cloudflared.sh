@@ -286,7 +286,7 @@ if [[ "$DO_LOGIN" = "1" || ( -z "$TUNNEL_TOKEN" && ! -f "$CFG_DIR/credentials.js
 
   log "creating tunnel '$TUNNEL_NAME' via Cloudflare API (over proxy ${DIAG_BEST_PROXY:-direct})..."
   python3 - "$CERT_PATH" "$CFG_DIR" "$TUNNEL_NAME" "$HOSTNAME_FQDN" "$ORIGIN_URL" "${DIAG_BEST_PROXY:-}" <<'PY'
-import base64, json, os, re, secrets, sys, urllib.error, urllib.parse, urllib.request
+import base64, json, os, re, secrets, subprocess, sys, urllib.parse
 
 cert_path, cfg_dir, tname, fqdn, origin, proxy = sys.argv[1:7]
 txt = open(cert_path).read()
@@ -296,22 +296,21 @@ if not m:
 cert = json.loads(base64.b64decode(m.group(1)).decode())
 acct, zone, token = cert["accountID"], cert["zoneID"], cert["apiToken"]
 
-handlers = [urllib.request.ProxyHandler({"https": proxy, "http": proxy})] if proxy else []
-opener = urllib.request.build_opener(*handlers)
-
 def cf_api(method, path, payload=None):
     url = f"https://api.cloudflare.com/client/v4{path}"
-    data = json.dumps(payload).encode() if payload is not None else None
-    req = urllib.request.Request(url, data=data, method=method, headers={
-        "Authorization": f"Bearer {token}",
-        "Content-Type": "application/json",
-    })
-    try:
-        with opener.open(req, timeout=15) as r:
-            return json.loads(r.read().decode())
-    except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", "ignore")
-        raise RuntimeError(f"HTTP {e.code} {path}: {body}")
+    cmd = ["curl", "-sS", "--max-time", "30", "--retry", "2", "-X", method,
+           "-H", f"Authorization: Bearer {token}",
+           "-H", "Content-Type: application/json"]
+    if proxy:
+        cmd += ["--proxy", proxy]
+    if payload is not None:
+        cmd += ["-d", json.dumps(payload)]
+    cmd.append(url)
+    out = subprocess.check_output(cmd, timeout=70).decode("utf-8", "ignore")
+    res = json.loads(out)
+    if not res.get("success"):
+        raise RuntimeError(f"CF API error {path}: {out}")
+    return res
 
 secret_b64 = base64.b64encode(secrets.token_bytes(32)).decode()
 tid = None
