@@ -56,18 +56,20 @@ tail -f /home/hatch/workspace/rb-agent/rb-agent.log
 
 ## 一键诊断与安装配置 cloudflared（curl）
 
-[](./setup-cloudflared.sh) 会自动探测当前沙箱环境（DNS 是否支持 SRV、直连  是否被拦截、IPv4/IPv6 代理 7844 透传情况），并按需生成无  的 （含  /  / DoH  刷新）。
+[`setup-cloudflared.sh`](./setup-cloudflared.sh) 会自动探测当前沙箱环境（DNS 是否支持 SRV、直连 `edge:7844` 是否被拦截、IPv4/IPv6 代理 7844 透传情况），并按需生成无 `systemd` 的 `run-tunnel.sh`（含 `dns-stub.py` / `relay.py` / DoH `hosts.fixed` 刷新）。
 
 ### 仅诊断环境（只读，不改机）
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/deepseekretro/wss-client-pty/main/muse/setup-cloudflared.sh   | bash -s -- --diagnose
+curl -fsSL https://raw.githubusercontent.com/deepseekretro/wss-client-pty/main/muse/setup-cloudflared.sh \
+  | bash -s -- --diagnose
 ```
 
 ### 自动诊断 + 安装配置并启动
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/deepseekretro/wss-client-pty/main/muse/setup-cloudflared.sh   | bash -s -- --start
+curl -fsSL https://raw.githubusercontent.com/deepseekretro/wss-client-pty/main/muse/setup-cloudflared.sh \
+  | bash -s -- --start
 ```
 
 常用参数：
