@@ -463,6 +463,7 @@ fi
 
 # ---------- 4. 按需写入 relay.py ----------
 if [[ "$DIAG_NEED_RELAY" = "1" ]]; then
+  RELAY_PRIMARY="$(python3 -c 'import urllib.parse,sys; u=urllib.parse.urlparse(sys.argv[1]); print(u.hostname or "198.19.0.1")' "${DIAG_BEST_PROXY:-http://198.19.0.1:3128}")"
   cat > "$CF_DIR/relay.py" <<PY
 #!/usr/bin/env python3
 """TCP relay: 127.0.0.x:7844 -> hatch egress proxy CONNECT -> CF edge:7844."""
@@ -470,7 +471,7 @@ import json, os, socket, threading
 
 CF_DIR = "$CF_DIR"
 MAP_FILE = os.path.join(CF_DIR, "edge-map.json")
-PROXY_HOST = "${DIAG_PROXY_V4:-198.19.0.1}"
+PROXY_HOSTS = [h for h in dict.fromkeys(["$RELAY_PRIMARY", "${DIAG_PROXY_V6:-}", "${DIAG_PROXY_V4:-198.19.0.1}"]) if h]
 PROXY_PORT = 3128
 
 def pipe(src, dst):
@@ -486,18 +487,32 @@ def pipe(src, dst):
         try: dst.shutdown(socket.SHUT_WR)
         except Exception: pass
 
+def connect_via_proxy(edge_ip):
+    for host in PROXY_HOSTS:
+        up = None
+        try:
+            fam = socket.AF_INET6 if ":" in host else socket.AF_INET
+            up = socket.socket(fam, socket.SOCK_STREAM)
+            up.settimeout(8)
+            up.connect((host, PROXY_PORT))
+            up.sendall(f"CONNECT {edge_ip}:7844 HTTP/1.1\r\nHost: {edge_ip}:7844\r\n\r\n".encode())
+            resp = up.recv(4096)
+            if resp and b"200" in resp.splitlines()[0]:
+                up.settimeout(None)
+                return up
+        except Exception:
+            pass
+        if up:
+            try: up.close()
+            except Exception: pass
+    return None
+
 def handle(client, edge_ip):
     up = None
     try:
-        fam = socket.AF_INET6 if ":" in PROXY_HOST else socket.AF_INET
-        up = socket.socket(fam, socket.SOCK_STREAM)
-        up.settimeout(10)
-        up.connect((PROXY_HOST, PROXY_PORT))
-        up.sendall(f"CONNECT {edge_ip}:7844 HTTP/1.1\r\nHost: {edge_ip}:7844\r\n\r\n".encode())
-        resp = up.recv(4096)
-        if b"200" not in resp.splitlines()[0]:
-            client.close(); up.close(); return
-        up.settimeout(None)
+        up = connect_via_proxy(edge_ip)
+        if not up:
+            client.close(); return
         t1 = threading.Thread(target=pipe, args=(client, up), daemon=True)
         t2 = threading.Thread(target=pipe, args=(up, client), daemon=True)
         t1.start(); t2.start(); t1.join(); t2.join()
