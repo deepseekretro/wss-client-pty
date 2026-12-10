@@ -261,8 +261,24 @@ if [[ "$DO_LOGIN" = "1" || ( -z "$TUNNEL_TOKEN" && ! -f "$CFG_DIR/credentials.js
   fi
 
   if [[ ! -f "$CERT_PATH" ]]; then
+    for cand in "$HOME/.cloudflared/cert.pem" "/home/hatch/.cloudflared/cert.pem" "/root/.cloudflared/cert.pem"; do
+      if [[ -f "$cand" ]]; then
+        cp -f "$cand" "$CERT_PATH"
+        chmod 600 "$CERT_PATH"
+        log "imported existing origin cert from $cand -> $CERT_PATH"
+        break
+      fi
+    done
+  fi
+  if [[ ! -f "$CERT_PATH" ]]; then
     log "请在浏览器打开下面打印的 Cloudflare 授权链接并完成授权..."
-    TUNNEL_ORIGIN_CERT="$CERT_PATH" "${PROXY_ENV[@]}" "$BIN_PATH" tunnel login
+    "${PROXY_ENV[@]}" "$BIN_PATH" tunnel login
+    for cand in "$HOME/.cloudflared/cert.pem" "/home/hatch/.cloudflared/cert.pem" "/root/.cloudflared/cert.pem"; do
+      if [[ -f "$cand" ]]; then
+        cp -f "$cand" "$CERT_PATH"
+        break
+      fi
+    done
     chmod 600 "$CERT_PATH"
   else
     log "reusing existing origin cert: $CERT_PATH"
