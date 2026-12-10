@@ -633,6 +633,123 @@ VMKA
   else
     log "VM write-log keepalive already configured"
   fi
+
+  # 轻量级壳应用（监听本地 origin 端口，默认 127.0.0.1:8080，展示 VM 保活日志与隧道状态）
+  SHELL_PORT="$(python3 -c 'import urllib.parse,sys; u=urllib.parse.urlparse(sys.argv[1]); print(u.port or (443 if u.scheme=="https" else 80))' "$ORIGIN_URL" 2>/dev/null || echo 8080)"
+  if [[ ! -f "$VM_KA_DIR/shell-server.js" ]]; then
+    cat > "$VM_KA_DIR/shell-server.js" <<'SHELLJS'
+#!/usr/bin/env node
+const fs = require("node:fs");
+const http = require("node:http");
+const os = require("node:os");
+const path = require("node:path");
+const { execSync } = require("node:child_process");
+
+const PORT = Number(process.env.SHELL_PORT || 8080);
+const HOST = process.env.SHELL_HOST || "127.0.0.1";
+const DIR = __dirname;
+
+function readJson(p) {
+  try { return JSON.parse(fs.readFileSync(p, "utf8")); } catch { return null; }
+}
+function readLogs(limit = 50) {
+  try {
+    return fs.readFileSync(path.join(DIR, "keepalive.log.jsonl"), "utf8")
+      .split("\n").filter(Boolean).slice(-limit).reverse()
+      .map((l) => { try { return JSON.parse(l); } catch { return { raw: l }; } });
+  } catch { return []; }
+}
+function isProcUp(name) {
+  try { execSync(`pgrep -x ${name}`, { stdio: "ignore" }); return true; } catch { return false; }
+}
+
+const HTML = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Muse Keepalive Status</title>
+<style>
+  body{font-family:system-ui,-apple-system,sans-serif;background:#f6f8fa;color:#1f2328;margin:0;padding:24px}
+  .wrap{max-width:860px;margin:0 auto}
+  .card{background:#fff;border:1px solid #d0d7de;border-radius:10px;padding:18px 20px;margin-bottom:16px;box-shadow:0 1px 2px rgba(0,0,0,.04)}
+  h1{margin:0 0 10px;font-size:20px;display:flex;align-items:center;gap:8px}
+  .dot{width:10px;height:10px;border-radius:50%;background:#1a7f37;display:inline-block}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-top:12px}
+  .kv{background:#f6f8fa;border-radius:8px;padding:10px 12px}
+  .k{font-size:12px;color:#57606a}.v{font-size:15px;font-weight:600;margin-top:4px;word-break:break-all}
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  th,td{text-align:left;padding:8px 10px;border-bottom:1px solid #eaeef2}
+  th{color:#57606a;font-weight:600}
+  .ok{color:#1a7f37;font-weight:600}
+</style></head><body><div class="wrap">
+  <div class="card">
+    <h1><span class="dot"></span>Muse VM Keepalive &amp; Tunnel Shell</h1>
+    <div class="grid" id="meta">Loading...</div>
+  </div>
+  <div class="card">
+    <h1 style="font-size:16px">最近保活日志（每 10s 自动刷新）</h1>
+    <table><thead><tr><th>时间 (UTC)</th><th>事件</th><th>Uptime (s)</th><th>状态</th></tr></thead>
+    <tbody id="rows"><tr><td colspan="4">Loading...</td></tr></tbody></table>
+  </div>
+</div>
+<script>
+async function refresh(){
+  const r = await fetch('/api/status'); const d = await r.json();
+  document.getElementById('meta').innerHTML = [
+    ['Hostname', d.hostname],
+    ['Uptime', d.uptime_seconds + ' s'],
+    ['cloudflared', d.cloudflared_running ? 'RUNNING' : 'DOWN'],
+    ['Last Heartbeat', d.heartbeat ? d.heartbeat.at : 'N/A']
+  ].map(([k,v])=>'<div class="kv"><div class="k">'+k+'</div><div class="v">'+v+'</div></div>').join('');
+  document.getElementById('rows').innerHTML = (d.logs.length ? d.logs : [{at:'-',event:'no logs yet',uptime_seconds:'-',ok:true}])
+    .map(x=>'<tr><td>'+x.at+'</td><td>'+(x.event||'-')+'</td><td>'+(x.uptime_seconds??'-')+'</td><td class="ok">'+(x.ok?'OK':'ERR')+'</td></tr>').join('');
+}
+refresh(); setInterval(refresh, 10000);
+</script></body></html>`;
+
+http.createServer((req, res) => {
+  if (req.url === "/health") {
+    res.writeHead(200, { "Content-Type": "text/plain" });
+    return res.end("ok\n");
+  }
+  if (req.url === "/api/status") {
+    const body = JSON.stringify({
+      ok: true,
+      at: new Date().toISOString(),
+      hostname: os.hostname(),
+      uptime_seconds: Math.floor(os.uptime()),
+      cloudflared_running: isProcUp("cloudflared"),
+      heartbeat: readJson(path.join(DIR, "heartbeat.json")),
+      logs: readLogs(50),
+    });
+    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+    return res.end(body);
+  }
+  res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+  res.end(HTML);
+}).listen(PORT, HOST, () => {
+  console.log(`keepalive-shell listening on http://${HOST}:${PORT}`);
+});
+SHELLJS
+    chmod +x "$VM_KA_DIR/shell-server.js"
+
+    cat > "$VM_KA_DIR/run-shell.sh" <<RUNSH
+#!/bin/sh
+set -eu
+DIR="$VM_KA_DIR"
+PORT="$SHELL_PORT"
+if pgrep -f "\$DIR/shell-server.js" >/dev/null 2>&1; then
+  exit 0
+fi
+# 若目标端口已有其他业务监听则不抢占
+if (exec 3<>"/dev/tcp/127.0.0.1/\$PORT") 2>/dev/null; then
+  exit 0
+fi
+export SHELL_PORT="\$PORT" SHELL_HOST="127.0.0.1"
+setsid /usr/bin/node "\$DIR/shell-server.js" >>"\$DIR/shell-server.log" 2>&1 < /dev/null &
+RUNSH
+    chmod +x "$VM_KA_DIR/run-shell.sh"
+    log "installed keepalive shell app: $VM_KA_DIR/shell-server.js (127.0.0.1:$SHELL_PORT)"
+  fi
+  "$VM_KA_DIR/run-shell.sh" || true
 fi
 
 if [[ "$INSTALL_KEEPALIVE" = "1" && -d /home/hatch/hooks ]]; then
@@ -645,9 +762,12 @@ if [[ "$INSTALL_KEEPALIVE" = "1" && -d /home/hatch/hooks ]]; then
 set -euo pipefail
 source "\$HATCH_HOOK_RUNTIME"
 
-# 每次巡检执行一次 VM 写日志保活（参考 muse-01）
+# 每次巡检执行一次 VM 写日志保活（参考 muse-01）并确保壳应用存活
 if [[ "\${HATCH_HOOK_DRY_RUN:-0}" != "1" && -f /home/hatch/workspace/vm-keepalive/keepalive.js ]]; then
   /usr/bin/node /home/hatch/workspace/vm-keepalive/keepalive.js >/dev/null 2>&1 || true
+fi
+if [[ "\${HATCH_HOOK_DRY_RUN:-0}" != "1" && -x /home/hatch/workspace/vm-keepalive/run-shell.sh ]]; then
+  /home/hatch/workspace/vm-keepalive/run-shell.sh >/dev/null 2>&1 || true
 fi
 
 LOCK=/home/hatch/hooks/state/cloudflared-watch.lock
