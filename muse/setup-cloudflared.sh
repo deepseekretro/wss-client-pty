@@ -19,7 +19,7 @@ BIN_PATH="$CF_DIR/bin/cloudflared"
 ORIGIN_URL="http://127.0.0.1:8080"
 PUBLIC_URL=""
 DIAGNOSE_ONLY=0
-INSTALL_HOOK=0
+INSTALL_KEEPALIVE=1
 START_NOW=0
 
 while [[ $# -gt 0 ]]; do
@@ -28,7 +28,8 @@ while [[ $# -gt 0 ]]; do
     --origin)       ORIGIN_URL="$2"; shift 2 ;;
     --public-url)   PUBLIC_URL="$2"; shift 2 ;;
     --cf-dir)       CF_DIR="$2"; CFG_DIR="$CF_DIR/config"; BIN_PATH="$CF_DIR/bin/cloudflared"; shift 2 ;;
-    --install-hook) INSTALL_HOOK=1; shift ;;
+    --install-hook) INSTALL_KEEPALIVE=1; shift ;;
+    --no-keepalive) INSTALL_KEEPALIVE=0; shift ;;
     --start)        START_NOW=1; shift ;;
     -h|--help)
       sed -n '2,15p' "$0"
@@ -56,7 +57,28 @@ result = {
     "need_dns_stub": True,
     "need_relay": True,
     "sample_edge_ip": "198.41.192.227",
+    "keepalive_hook_ok": False,
+    "keepalive_fast_link_ok": False,
 }
+
+# 0. Check keepalive setup (Method 1: hooks watchdog; Method 2: fast rb-agent-watch linkage / vm-keepalive)
+hook_def = "/home/hatch/hooks/definitions/cloudflared-watch.json"
+hook_sh = "/home/hatch/hooks/scripts/cloudflared-watch.sh"
+if os.path.isfile(hook_def) and os.path.isfile(hook_sh):
+    result["keepalive_hook_ok"] = True
+else:
+    # Also accept muse-01 naming
+    if os.path.isfile("/home/hatch/hooks/definitions/muse-stack-watchdog.json"):
+        result["keepalive_hook_ok"] = True
+
+for p in ("/home/hatch/hooks/scripts/rb-agent-watch.sh", "/home/hatch/hooks/scripts/muse-01-watchdog.sh"):
+    if os.path.isfile(p):
+        try:
+            txt = open(p).read()
+            if "cloudflared-watch.sh" in txt or "muse-stack-watchdog.sh" in txt:
+                result["keepalive_fast_link_ok"] = True
+        except Exception:
+            pass
 
 # 1. Read hatch-egress-proxy from /etc/hosts
 try:
@@ -159,6 +181,8 @@ printf "  IPv4 代理 (%s) : %s\n" "${DIAG_PROXY_V4:-none}" "$([ "$DIAG_PROXY_V4
 printf "  IPv6 代理 (%s) : %s\n" "${DIAG_PROXY_V6:-none}" "$([ "$DIAG_PROXY_V6_7844_OK" = 1 ] && echo 'OK (7844 透传)' || echo 'FAIL')"
 printf "  推荐模式           : %s\n" "$([ "$DIAG_NEED_DNS_STUB" = 0 ] && [ "$DIAG_NEED_RELAY" = 0 ] && echo 'muse-01 精简模式 (hosts.fixed 直连)' || echo 'muse-02 兼容模式 (dns-stub + relay)')"
 printf "  选用代理           : %s\n" "${DIAG_BEST_PROXY:-none}"
+printf "  保活方式1 (Hook)   : %s\n" "$([ "$DIAG_KEEPALIVE_HOOK_OK" = 1 ] && echo 'OK (已配置)' || echo 'MISSING (安装时将自动补齐)')"
+printf "  保活方式2 (快联动) : %s\n" "$([ "$DIAG_KEEPALIVE_FAST_LINK_OK" = 1 ] && echo 'OK (已配置)' || echo 'MISSING (安装时将自动补齐)')"
 echo "============================================================"
 
 if [[ "$DIAGNOSE_ONLY" = "1" ]]; then
@@ -468,7 +492,111 @@ EOF
 chmod +x "$CF_DIR/run-tunnel.sh"
 log "wrote $CF_DIR/run-tunnel.sh"
 
-# ---------- 6. 可选：启动 ----------
+# ---------- 6. 保活检查与自动补齐（参考 muse-01 双方式） ----------
+if [[ "$INSTALL_KEEPALIVE" = "1" && -d /home/hatch/hooks ]]; then
+  mkdir -p /home/hatch/hooks/definitions /home/hatch/hooks/scripts /home/hatch/hooks/state
+
+  # 方式 1：60s Hook Watchdog（带 flock + 可选公网探活）
+  if [[ "$DIAG_KEEPALIVE_HOOK_OK" = "0" ]]; then
+    cat > /home/hatch/hooks/scripts/cloudflared-watch.sh <<HOOKSH
+#!/usr/bin/env bash
+set -euo pipefail
+source "\$HATCH_HOOK_RUNTIME"
+
+LOCK=/home/hatch/hooks/state/cloudflared-watch.lock
+mkdir -p /home/hatch/hooks/state
+CF="$CF_DIR"
+NEED_DNS_STUB=$DIAG_NEED_DNS_STUB
+NEED_RELAY=$DIAG_NEED_RELAY
+PUBLIC_URL="$PUBLIC_URL"
+PUBLIC_STATE=/home/hatch/hooks/state/cloudflared-public-fail
+
+tunnel_ok() {
+  pgrep -x cloudflared >/dev/null 2>&1 || return 1
+  if [ "\$NEED_DNS_STUB" = "1" ]; then pgrep -f "\$CF/dns-stub.py" >/dev/null 2>&1 || return 1; fi
+  if [ "\$NEED_RELAY" = "1" ]; then pgrep -f "\$CF/relay.py" >/dev/null 2>&1 || return 1; fi
+  return 0
+}
+
+public_dead() {
+  [ -n "\$PUBLIC_URL" ] || return 1
+  [[ "\${HATCH_HOOK_DRY_RUN:-0}" != "1" ]] || return 1
+  local code first now
+  code="\$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 --proxy '${DIAG_BEST_PROXY:-http://198.19.0.1:3128}' "\$PUBLIC_URL" 2>/dev/null || echo 000)"
+  if [ "\$code" = "200" ]; then rm -f "\$PUBLIC_STATE"; return 1; fi
+  if [ -f "\$PUBLIC_STATE" ]; then
+    first="\$(cat "\$PUBLIC_STATE" 2>/dev/null || echo 0)"
+    now="\$(date +%s)"
+    [ \$(( now - first )) -ge 120 ] && return 0
+    return 1
+  fi
+  date +%s > "\$PUBLIC_STATE"
+  return 1
+}
+
+if tunnel_ok && ! public_dead; then
+  silent "cloudflared healthy"
+  exit 0
+fi
+
+[[ "\${HATCH_HOOK_DRY_RUN:-0}" != "1" ]] || { wake "cloudflared-down-dry-run" '{"dry_run":true}'; exit 0; }
+
+exec 9>"\$LOCK"
+flock -n 9 || { silent "recovery in progress"; exit 0; }
+
+pkill -x cloudflared 2>/dev/null || true
+sleep 1
+"\$CF/run-tunnel.sh" >> /home/hatch/hooks/state/cloudflared-watch-last.log 2>&1 9>&- || true
+rm -f "\$PUBLIC_STATE"
+sleep 10
+if tunnel_ok; then
+  silent "cloudflared recovered"
+else
+  wake "cloudflared-restart-failed" '{"restarted":false}'
+fi
+HOOKSH
+    chmod +x /home/hatch/hooks/scripts/cloudflared-watch.sh
+
+    cat > /home/hatch/hooks/definitions/cloudflared-watch.json <<'HOOKJSON'
+{
+  "version": 1,
+  "id": "cloudflared-watch",
+  "enabled": true,
+  "script_path": "~/hooks/scripts/cloudflared-watch.sh",
+  "prompt": "cloudflared 隧道未运行且自动拉起失败，请检查 ~/workspace/cloudflared/config/cloudflared.log 并执行 ~/workspace/cloudflared/run-tunnel.sh。",
+  "poll_interval_secs": 60,
+  "script_timeout_secs": 300,
+  "presentation_locale": "zh-CN"
+}
+HOOKJSON
+    log "installed keepalive Method 1: ~/hooks/scripts/cloudflared-watch.sh (60s)"
+  else
+    log "keepalive Method 1 already configured"
+  fi
+
+  # 方式 2：若存在高频 rb-agent-watch.sh 且未联动，自动注入 60s 节流联动恢复；同时补齐 vm-keepalive 心跳脚本
+  if [[ "$DIAG_KEEPALIVE_FAST_LINK_OK" = "0" && -f /home/hatch/hooks/scripts/rb-agent-watch.sh ]]; then
+    cat >> /home/hatch/hooks/scripts/rb-agent-watch.sh <<'LINK'
+
+# Auto-injected by setup-cloudflared.sh: fast recovery linkage (60s throttle)
+if [[ "${HATCH_HOOK_DRY_RUN:-0}" != "1" ]] && ! pgrep -x cloudflared >/dev/null 2>&1; then
+  _cf_mark="$HOME/hooks/state/cf-fast-trigger"
+  _now="$(date +%s)"
+  _last="$(stat -c %Y "$_cf_mark" 2>/dev/null || echo 0)"
+  if (( _now - _last >= 60 )); then
+    mkdir -p "$HOME/hooks/state"
+    printf '%s\n' "$_now" > "$_cf_mark"
+    nohup setsid bash "$HOME/hooks/scripts/cloudflared-watch.sh" >/dev/null 2>&1 < /dev/null &
+  fi
+fi
+LINK
+    log "installed keepalive Method 2: linked rb-agent-watch.sh -> cloudflared-watch.sh"
+  elif [[ "$DIAG_KEEPALIVE_FAST_LINK_OK" = "1" ]]; then
+    log "keepalive Method 2 already configured"
+  fi
+fi
+
+# ---------- 7. 可选：启动 ----------
 if [[ "$START_NOW" = "1" ]]; then
   "$CF_DIR/run-tunnel.sh"
 fi
