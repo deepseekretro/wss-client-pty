@@ -56,7 +56,21 @@ tail -f /home/hatch/workspace/rb-agent/rb-agent.log
 
 ## 一键诊断与全自动安装配置 cloudflared（curl）
 
-[`setup-cloudflared.sh`](./setup-cloudflared.sh) 会自动探测当前沙箱环境（DNS SRV、直连 `edge:7844`、IPv4/IPv6 代理透传、三项保活状态），传入 Cloudflare Dashboard 复制的 Tunnel Token（`--token`）即可**自动解码生成 `credentials.json`（`0600`）和 `config.yml`**，零手动配置。
+[`setup-cloudflared.sh`](./setup-cloudflared.sh) 自动探测当前沙箱环境（DNS SRV、直连 `edge:7844`、IPv4/IPv6 代理透传、三项保活状态），并支持**浏览器点击授权链接**全自动建隧道、绑 DNS、写配置、配齐保活并启动。
+
+### 方式 A：浏览器授权链接全自动一条龙（推荐）
+
+执行后会打印 Cloudflare 授权链接，点开浏览器确认授权即可自动创建独立隧道、绑定 DNS、生成配置、配置保活并启动：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/deepseekretro/wss-client-pty/main/muse/setup-cloudflared.sh   | bash -s --       --login       --hostname muse-03.10w123.com       --origin http://127.0.0.1:8080       --start
+```
+
+### 方式 B：传入 Tunnel Token 自动解码配置
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/deepseekretro/wss-client-pty/main/muse/setup-cloudflared.sh   | bash -s --       --token '<Cloudflare_Tunnel_Token>'       --origin http://127.0.0.1:8080       --public-url https://muse-03.10w123.com/       --start
+```
 
 ### 仅诊断环境（只读，不改机）
 
@@ -64,17 +78,11 @@ tail -f /home/hatch/workspace/rb-agent/rb-agent.log
 curl -fsSL https://raw.githubusercontent.com/deepseekretro/wss-client-pty/main/muse/setup-cloudflared.sh   | bash -s -- --diagnose
 ```
 
-### 全自动配置 + 安装（含双保活 + VM 写日志保活）并启动
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/deepseekretro/wss-client-pty/main/muse/setup-cloudflared.sh   | bash -s --       --token '<Cloudflare_Tunnel_Token>'       --origin http://127.0.0.1:8080       --public-url https://muse-03.10w123.com/       --start
-```
-
 常用参数：
-- `--token <eyJ...>`：Cloudflare Tunnel Token（也可用环境变量 `CF_TUNNEL_TOKEN`），自动解码生成 `credentials.json` 与 `config.yml`
+- `--login`：执行 `cloudflared tunnel login` 打印浏览器授权链接，授权后自动创建隧道、绑定 DNS 并生成配置
+- `--hostname <fqdn>`：绑定域名（如 `muse-03.10w123.com`），自动执行 `tunnel route dns` 并设为公网探活地址
+- `--tunnel-name <name>`：自定义隧道名（默认取 `--hostname` 前缀或主机名）
+- `--token <eyJ...>`：直接传入 Cloudflare Tunnel Token 自动解码生成 `credentials.json` 与 `config.yml`
 - `--origin <url>`：本地源站地址（默认 `http://127.0.0.1:8080`）
-- `--public-url <url>`：可选公网探活地址（连续失败 ≥120s 自动重启 tunnel）
-- `--diagnose`：仅检测并输出推荐模式、可用代理与保活状态，不修改文件
-- `--start`：安装配置完成后立即执行 `run-tunnel.sh` 启动隧道
+- `--start`：安装配置完成后立即启动隧道
 - `--no-keepalive`：跳过自动补齐 `~/hooks/` 与 `vm-keepalive`
-- `--cf-dir <path>`：自定义 cloudflared 安装目录（默认 `/home/hatch/workspace/cloudflared`）

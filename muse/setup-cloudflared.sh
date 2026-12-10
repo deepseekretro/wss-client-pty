@@ -19,6 +19,9 @@ BIN_PATH="$CF_DIR/bin/cloudflared"
 ORIGIN_URL="http://127.0.0.1:8080"
 PUBLIC_URL=""
 TUNNEL_TOKEN="${CF_TUNNEL_TOKEN:-}"
+DO_LOGIN=0
+TUNNEL_NAME=""
+HOSTNAME_FQDN=""
 DIAGNOSE_ONLY=0
 INSTALL_KEEPALIVE=1
 START_NOW=0
@@ -29,6 +32,9 @@ while [[ $# -gt 0 ]]; do
     --origin)       ORIGIN_URL="$2"; shift 2 ;;
     --public-url)   PUBLIC_URL="$2"; shift 2 ;;
     --token)        TUNNEL_TOKEN="$2"; shift 2 ;;
+    --login)        DO_LOGIN=1; shift ;;
+    --tunnel-name)  TUNNEL_NAME="$2"; shift 2 ;;
+    --hostname)     HOSTNAME_FQDN="$2"; shift 2 ;;
     --cf-dir)       CF_DIR="$2"; CFG_DIR="$CF_DIR/config"; BIN_PATH="$CF_DIR/bin/cloudflared"; shift 2 ;;
     --install-hook) INSTALL_KEEPALIVE=1; shift ;;
     --no-keepalive) INSTALL_KEEPALIVE=0; shift ;;
@@ -241,6 +247,55 @@ if [[ ! -x "$BIN_PATH" ]]; then
   fi
 else
   log "cloudflared binary already exists: $("$BIN_PATH" --version)"
+fi
+
+# 若指定 --login（或无 --token 且本地无 credentials.json 时自动进入浏览器授权），
+# 执行 cloudflared tunnel login 输出授权链接，授权后自动创建隧道、绑定 DNS、生成 config.yml
+if [[ "$DO_LOGIN" = "1" || ( -z "$TUNNEL_TOKEN" && ! -f "$CFG_DIR/credentials.json" && -n "$HOSTNAME_FQDN" ) ]]; then
+  TUNNEL_NAME="${TUNNEL_NAME:-${HOSTNAME_FQDN%%.*}}"
+  TUNNEL_NAME="${TUNNEL_NAME:-$(hostname)-tunnel}"
+  CERT_PATH="$CFG_DIR/cert.pem"
+  PROXY_ENV=()
+  if [[ -n "$DIAG_BEST_PROXY" ]]; then
+    PROXY_ENV=(env HTTPS_PROXY="$DIAG_BEST_PROXY" HTTP_PROXY="$DIAG_BEST_PROXY" https_proxy="$DIAG_BEST_PROXY" http_proxy="$DIAG_BEST_PROXY" NO_PROXY="localhost,127.0.0.1,::1")
+  fi
+
+  if [[ ! -f "$CERT_PATH" ]]; then
+    log "请在浏览器打开下面打印的 Cloudflare 授权链接并完成授权..."
+    TUNNEL_ORIGIN_CERT="$CERT_PATH" "${PROXY_ENV[@]}" "$BIN_PATH" tunnel login
+    chmod 600 "$CERT_PATH"
+  else
+    log "reusing existing origin cert: $CERT_PATH"
+  fi
+
+  log "creating tunnel '$TUNNEL_NAME'..."
+  CREATE_OUT="$(TUNNEL_ORIGIN_CERT="$CERT_PATH" "${PROXY_ENV[@]}" "$BIN_PATH" tunnel --credentials-file "$CFG_DIR/credentials.json" create "$TUNNEL_NAME" 2>&1)"
+  echo "$CREATE_OUT"
+  chmod 600 "$CFG_DIR/credentials.json"
+  TID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["TunnelID"])' "$CFG_DIR/credentials.json")"
+
+  if [[ -n "$HOSTNAME_FQDN" ]]; then
+    log "routing DNS $HOSTNAME_FQDN -> tunnel $TID"
+    TUNNEL_ORIGIN_CERT="$CERT_PATH" "${PROXY_ENV[@]}" "$BIN_PATH" tunnel route dns --overwrite-dns "$TID" "$HOSTNAME_FQDN"
+    cat > "$CFG_DIR/config.yml" <<CFGYML
+tunnel: $TID
+credentials-file: $CFG_DIR/credentials.json
+ingress:
+  - hostname: $HOSTNAME_FQDN
+    service: $ORIGIN_URL
+  - service: http_status:404
+CFGYML
+    [[ -z "$PUBLIC_URL" ]] && PUBLIC_URL="https://$HOSTNAME_FQDN/"
+  else
+    cat > "$CFG_DIR/config.yml" <<CFGYML
+tunnel: $TID
+credentials-file: $CFG_DIR/credentials.json
+ingress:
+  - service: $ORIGIN_URL
+CFGYML
+  fi
+  chmod 644 "$CFG_DIR/config.yml"
+  log "auto-configured tunnel=$TID -> origin=$ORIGIN_URL"
 fi
 
 # ---------- 3. 按需写入 dns-stub.py ----------
