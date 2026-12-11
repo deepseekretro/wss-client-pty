@@ -238,9 +238,102 @@ console.log("已写入:", line.trim());
 KAJS
 fi
 
+# Install the cron-request-watch hook FIRST (blank machines have no hook at all).
+# Without it, a cron-request.json written below would never be polled, woken
+# or surfaced to chat. Installing the hook needs no chat approval: it only
+# writes files under ~/hooks/; chat approval is only needed later, when the
+# platform schedule itself is created. The hook definition is written with
+# enabled:true because no one is around on a blank machine to dry-run/enable
+# it; whether the runtime picks up a hand-written definition file is still
+# unverified, so the installer only writes the request after this step and
+# the request is verified as consumed in chat afterwards.
+if true; then
+  # Always create the hook dirs: a blank machine may not have ~/hooks/ at all,
+  # and gating on its existence would skip the whole hook install.
+  mkdir -p "$HOME/hooks/scripts" "$HOME/hooks/definitions" "$HOME/hooks/state"
+  if [[ ! -f "$HOME/hooks/scripts/cron-request-watch.sh" ]]; then
+    cat > "$HOME/hooks/scripts/cron-request-watch.sh" <<'CRONREQSH'
+#!/usr/bin/env bash
+set -euo pipefail
+source "$HATCH_HOOK_RUNTIME"
+
+REQ="$HOME/hooks/state/cron-request.json"
+PENDING="$HOME/hooks/state/cron-request.pending.json"
+INVALID="$HOME/hooks/state/cron-request.invalid.json"
+
+# No request file yet: nothing to do.
+if [[ ! -f "$REQ" ]]; then
+  silent "no cron request"
+  exit 0
+fi
+
+# A previous request is still awaiting a decision: do not wake again,
+# and do not overwrite it. The installer must wait until it is consumed.
+if [[ -f "$PENDING" ]]; then
+  silent "pending cron request not yet decided"
+  exit 0
+fi
+
+# Empty file: ignore it.
+if [[ ! -s "$REQ" ]]; then
+  silent "cron request file empty"
+  exit 0
+fi
+
+# Dry run must not consume or move anything.
+if [[ "${HATCH_HOOK_DRY_RUN:-0}" = "1" ]]; then
+  if jq -e . "$REQ" >/dev/null 2>&1; then
+    wake "cron-request-dry-run" '{"dry_run":true}'
+  else
+    wake "cron-request-invalid-dry-run" '{"dry_run":true}'
+  fi
+  exit 0
+fi
+
+# Invalid JSON: move it aside once so it does not wake every poll,
+# and wake the worker to report it.
+if ! jq -e . "$REQ" >/dev/null 2>&1; then
+  mv "$REQ" "$INVALID"
+  wake "cron-request-invalid" '{"invalid":true}'
+  exit 0
+fi
+
+# Valid new request: consume it atomically by moving it to pending.
+# The worker reports it to the main agent; the main agent archives
+# the pending file only after the user decides.
+HASH="$(sha256sum "$REQ" | cut -d' ' -f1)"
+mv "$REQ" "$PENDING"
+wake "cron-request-new" "{\"hash\":\"$HASH\"}"
+CRONREQSH
+    chmod +x "$HOME/hooks/scripts/cron-request-watch.sh"
+  fi
+  if [[ ! -f "$HOME/hooks/definitions/cron-request-watch.json" ]]; then
+    NOW_MS="$(date +%s000)"
+    cat > "$HOME/hooks/definitions/cron-request-watch.json" <<CRONREQJSON
+{
+  "version": 1,
+  "id": "cron-request-watch",
+  "enabled": true,
+  "script_path": "~/hooks/scripts/cron-request-watch.sh",
+  "prompt": "你被 cron-request-watch hook 唤醒，说明 ~/hooks/state/cron-request.pending.json 里有一份新的定时任务申请（安装脚本写的，不是我写的）。\n\n先原样读出这个 pending 文件，不要编造、不要补全字段。核对 JSON 是否有效、标题、时间/频率、要做的事是否齐全；检查文件里是否含有密码、token、密钥类内容，有则在报告里明确警告，且不要建任务。\n\n把申请内容原样报告给主 agent，由主 agent 在主聊天里向 Riku 展示全文并等他明确点头。只有 Riku 明确同意后，主 agent 才用 cron.add 建任务；不同意、没回话，都不建。\n\n不要自己直接建 cron，也不要自己删 pending 文件。建或不建的决定由主 agent 在聊天里做出，决定后主 agent 负责把 pending 文件归档（同意：cron-request.done-<hash>.json，不同意：cron-request.rejected-<hash>.json），并在当天的记忆文件里记一笔结果。不要在 workspace/goals/*/files/ 或 workspace/your_files/ 下写报告文件。",
+  "poll_interval_secs": 60,
+  "script_timeout_secs": 120,
+  "delivery": {
+    "surface": "main"
+  },
+  "presentation_locale": "zh-CN",
+  "created_at_ms": ${NOW_MS},
+  "updated_at_ms": ${NOW_MS}
+}
+CRONREQJSON
+  fi
+  echo "[muse-install] installed ~/hooks/cron-request-watch (script + definition, 60s poll)"
+fi
+
 # Request Muse runtime schedule approval via chat (file-based, async).
 # Writes ~/hooks/state/cron-request.json once; the cron-request-watch hook
-# (60s poll) surfaces it for approval. Does not wait, does not create cron.
+# installed above (60s poll) surfaces it for approval. Does not wait,
+# does not create cron.
 # Skipped if a request is already pending, or a keepalive cron already exists.
 if [[ ! -f "$HOME/hooks/state/cron-request.json" && ! -f "$HOME/hooks/state/cron-request.pending.json" ]]; then
   if ! ls "$HOME"/workspace/goals/goal/crons/minutely/sandbox-keepalive*.md "$HOME"/workspace/cron.d/minutely/*keepalive*.md >/dev/null 2>&1; then
@@ -330,8 +423,9 @@ sleep 2
 RUN
 chmod +x "$INSTALL_DIR/run-agent.sh"
 
-# Install ~/hooks/ watchdog if /home/hatch/hooks exists
-if [[ "$INSTALL_HOOK" = "1" && -d /home/hatch/hooks ]]; then
+# Install ~/hooks/ watchdog (blank machines may not have ~/hooks/ yet, so
+# create the dirs first instead of gating on their existence).
+if [[ "$INSTALL_HOOK" = "1" ]]; then
   mkdir -p /home/hatch/hooks/definitions /home/hatch/hooks/scripts
   write_watch_script() {
     local target="$1"
