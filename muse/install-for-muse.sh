@@ -123,6 +123,12 @@ source "$DIR/agent.env"
 
 export HOME="${RB_HOME:-/home/hatch}"
 export NODE_USE_ENV_PROXY=1
+# Supervisord may be started from a stripped environment (hook/daemon) that
+# lacks the egress CA variables present in an interactive exec shell.
+if [[ -f /run/hatch/egress-tls/ca-bundle.pem ]]; then
+  export NODE_EXTRA_CA_CERTS="${NODE_EXTRA_CA_CERTS:-/run/hatch/egress-tls/ca-bundle.pem}"
+  export SSL_CERT_FILE="${SSL_CERT_FILE:-/run/hatch/egress-tls/ca-bundle.pem}"
+fi
 if [[ -n "${RB_PROXY:-}" ]]; then
   export HTTPS_PROXY="$RB_PROXY" HTTP_PROXY="$RB_PROXY" https_proxy="$RB_PROXY" http_proxy="$RB_PROXY"
   export NO_PROXY="localhost,127.0.0.1,::1" no_proxy="localhost,127.0.0.1,::1"
@@ -279,7 +285,16 @@ healthy() {
   local st
   st="\$("\$SUPC" -c "\$SUP_CONF" status 2>/dev/null || true)"
   [ -n "\$st" ] || return 1
-  ! echo "\$st" | grep -qv "RUNNING"
+  ! echo "\$st" | grep -qv "RUNNING" || return 1
+  # Require a socket fd on rb-agent after a 60s startup grace period
+  local pid etime
+  pid="\$("\$SUPC" -c "\$SUP_CONF" pid rb-agent 2>/dev/null || true)"
+  [ -n "\$pid" ] && [ "\$pid" != "0" ] || return 1
+  etime="\$(ps -o etimes= -p "\$pid" 2>/dev/null | tr -d ' ')"
+  if [ -n "\$etime" ] && [ "\$etime" -lt 60 ]; then
+    return 0
+  fi
+  ls -l "/proc/\$pid/fd" 2>/dev/null | grep -q socket
 }
 
 if healthy; then
@@ -297,7 +312,7 @@ if ! pgrep -f "supervisord -c \$SUP_CONF" >/dev/null 2>&1; then
   "\$SUPD" -c "\$SUP_CONF" >/dev/null 2>&1 || true
   sleep 2
 fi
-"\$SUPC" -c "\$SUP_CONF" start all >/dev/null 2>&1 || true
+"\$SUPC" -c "\$SUP_CONF" restart rb-agent >/dev/null 2>&1 || "\$SUPC" -c "\$SUP_CONF" start all >/dev/null 2>&1 || true
 sleep 3
 
 if healthy; then
