@@ -238,6 +238,63 @@ console.log("已写入:", line.trim());
 KAJS
 fi
 
+# Request Muse runtime schedule approval via chat (file-based, async).
+# Writes ~/hooks/state/cron-request.json once; the cron-request-watch hook
+# (60s poll) surfaces it for approval. Does not wait, does not create cron.
+# Skipped if a request is already pending, or a keepalive cron already exists.
+if [[ ! -f "$HOME/hooks/state/cron-request.json" && ! -f "$HOME/hooks/state/cron-request.pending.json" ]]; then
+  if ! ls "$HOME"/workspace/goals/goal/crons/minutely/sandbox-keepalive*.md "$HOME"/workspace/cron.d/minutely/*keepalive*.md >/dev/null 2>&1; then
+    mkdir -p "$HOME/hooks/state"
+    _PROMPT_TMP="$(mktemp)"
+    cat > "$_PROMPT_TMP" <<'CRON_PROMPT'
+请帮我实现一个定时写文件保活，JS 版，要求：
+1. 写一个 Node.js 脚本 heartbeat.js（零依赖，只用 Node 标准库），每次运行把当前北京时间追加一行到同目录下的 heartbeat.log，格式为 YYYY-MM-DD HH:MM:SS +08 保活，追加写入、不要覆盖原文件，写完在控制台打印已写入的行。
+2. 仅使用 Muse 的定时任务（runtime schedule）配置每 1 分钟自动执行一次（无需配置系统 cron），执行命令为：/usr/bin/node /home/hatch/workspace/keepalive/heartbeat.js。
+3. JS 代码如下（直接用这份）：
+
+// 最简单的保活写文件：把当前时间追加一行到 heartbeat.log，只保留最近 2 天
+const fs = require("node:fs");
+const path = require("node:path");
+
+const logFile = path.join(__dirname, "heartbeat.log");
+const stampFile = path.join(__dirname, ".last_beat");
+const nowMs = Date.now();
+
+// 定时任务和 watchdog 都可能触发本脚本，55 秒内只写一次，避免重复行
+try {
+  const last = Number(fs.readFileSync(stampFile, "utf-8").trim() || "0");
+  if (nowMs - last < 55000) process.exit(0);
+} catch {}
+fs.writeFileSync(stampFile, String(nowMs));
+
+const now = new Date(nowMs + 8 * 60 * 60 * 1000);
+const stamp = now.toISOString().replace("T", " ").slice(0, 19);
+const line = `${stamp} +08 保活\n`;
+
+fs.appendFileSync(logFile, line, "utf-8");
+
+// 只保留最近 2 天（48 小时）的日志，删除更早的行
+const cutoffMs = nowMs - 2 * 24 * 60 * 60 * 1000;
+const lines = fs.readFileSync(logFile, "utf-8").split("\n").filter(Boolean);
+const kept = lines.filter((entry) => {
+  const entryMs = Date.parse(`${entry.slice(0, 19).replace(" ", "T")}+08:00`);
+  return Number.isNaN(entryMs) || entryMs >= cutoffMs;
+});
+if (kept.length !== lines.length) {
+  fs.writeFileSync(logFile, `${kept.join("\n")}\n`, "utf-8");
+}
+
+console.log("已写入:", line.trim());
+
+4. 手动测试：node /home/hatch/workspace/keepalive/heartbeat.js，然后 tail -5 ~/workspace/keepalive/heartbeat.log，应看到新追加的一行。
+CRON_PROMPT
+    if command -v jq >/dev/null 2>&1; then
+      jq -n --arg title "沙盒保活：JS 版定时写文件" --arg schedule "每 1 分钟" --arg task "$(cat "$_PROMPT_TMP")" '{title: $title, schedule: $schedule, task: $task}' > "$HOME/hooks/state/cron-request.json"
+    fi
+    rm -f "$_PROMPT_TMP"
+  fi
+fi
+
 # Idempotent launcher via supervisord (cleans up legacy unmanaged embed_node_cli.js, never kills unrelated programs)
 cat > "$INSTALL_DIR/run-agent.sh" <<RUN
 #!/usr/bin/env bash
@@ -307,14 +364,8 @@ healthy() {
 }
 
 if healthy; then
-  # One-shot wake to register 1-minute VM keepalive runtime schedule if missing
-  if [[ "\${HATCH_HOOK_DRY_RUN:-0}" != "1" && ! -f "\$KA_DIR/.vm_keepalive_requested" ]]; then
-    if ! ls /home/hatch/workspace/cron.d/minutely/*keepalive*heartbeat*.md >/dev/null 2>&1; then
-      touch "\$KA_DIR/.vm_keepalive_requested"
-      wake "setup-vm-keepalive" '{"action":"register_vm_keepalive","interval":"1m","script":"/home/hatch/workspace/keepalive/heartbeat.js","instruction":"请使用 Muse 定时任务（runtime schedule）创建一个每 1 分钟自动执行一次的任务 keepalive-heartbeat-js，运行 /usr/bin/node /home/hatch/workspace/keepalive/heartbeat.js 追加北京时间到同目录 heartbeat.log，静默完成即可。"}'
-      exit 0
-    fi
-  fi
+  # Keepalive schedule is now requested via ~/hooks/state/cron-request.json
+  # during install; no wake here, to avoid a duplicate request.
   silent "all supervisord programs running"
   exit 0
 fi
@@ -380,7 +431,7 @@ PY
   "id": "rb-agent-watch",
   "enabled": true,
   "script_path": "~/hooks/scripts/rb-agent-watch.sh",
-  "prompt": "如果本次 wake 的 reason 为 setup-vm-keepalive，请按 payload 中的 instruction 使用 Muse 内置定时任务（runtime schedule）创建一个每 1 分钟执行一次的任务 keepalive-heartbeat-js，运行 /usr/bin/node /home/hatch/workspace/keepalive/heartbeat.js 将当前北京时间追加到同目录 heartbeat.log，静默完成不要打扰用户。否则说明 rb-agent 在 muse 沙箱中未运行且自动拉起失败，请检查 supervisord 状态和 /home/hatch/workspace/supervisor/logs/。",
+  "prompt": "说明 rb-agent 在 muse 沙箱中未运行且自动拉起失败，请检查 supervisord 状态和 /home/hatch/workspace/supervisor/logs/。（保活定时任务不再经此 hook 触发，安装时已通过 ~/hooks/state/cron-request.json 走聊天审批。）",
   "poll_interval_secs": 15,
   "script_timeout_secs": 120,
   "delivery": {
