@@ -221,22 +221,22 @@ else:
     (conf_d / "rb-agent.conf").write_text(prog_block, encoding="utf-8")
 PY
 
-# Keepalive heartbeat script (appends 1 line/min to keepalive/heartbeat.log)
-cat > "$KA_DIR/heartbeat.js" <<'KAJS'
+# Keepalive heartbeat script (do not overwrite if already present)
+if [[ ! -f "$KA_DIR/heartbeat.js" ]]; then
+  cat > "$KA_DIR/heartbeat.js" <<'KAJS'
+// 最简单的保活写文件：把当前时间追加一行到 heartbeat.log
 const fs = require("node:fs");
 const path = require("node:path");
+
 const logFile = path.join(__dirname, "heartbeat.log");
-const stampFile = path.join(__dirname, ".last_beat");
-const nowMs = Date.now();
-try {
-  const last = Number(fs.readFileSync(stampFile, "utf-8").trim() || "0");
-  if (nowMs - last < 55000) process.exit(0);
-} catch {}
-fs.writeFileSync(stampFile, String(nowMs));
-const now = new Date(nowMs + 8 * 60 * 60 * 1000);
+const now = new Date(Date.now() + 8 * 60 * 60 * 1000);
 const stamp = now.toISOString().replace("T", " ").slice(0, 19);
-fs.appendFileSync(logFile, `${stamp} +08 保活\n`, "utf-8");
+const line = `${stamp} +08 保活 (js)\n`;
+
+fs.appendFileSync(logFile, line, "utf-8");
+console.log("已写入:", line.trim());
 KAJS
+fi
 
 # Idempotent launcher via supervisord (never kills unrelated programs)
 cat > "$INSTALL_DIR/run-agent.sh" <<RUN
@@ -275,10 +275,7 @@ SUP="${SUP_DIR}"
 SUPD="\$SUP/bin/supervisord"
 SUPC="\$SUP/bin/supervisorctl"
 SUP_CONF="\$SUP/supervisord.conf"
-
-if [[ "\${HATCH_HOOK_DRY_RUN:-0}" != "1" && -f "${KA_DIR}/heartbeat.js" ]]; then
-  /usr/bin/node "${KA_DIR}/heartbeat.js" >/dev/null 2>&1 || true
-fi
+KA_DIR="${KA_DIR}"
 
 healthy() {
   pgrep -f "supervisord -c \$SUP_CONF" >/dev/null 2>&1 || return 1
@@ -298,6 +295,14 @@ healthy() {
 }
 
 if healthy; then
+  # One-shot wake to register 1-minute VM keepalive runtime schedule if missing
+  if [[ "\${HATCH_HOOK_DRY_RUN:-0}" != "1" && ! -f "\$KA_DIR/.vm_keepalive_requested" ]]; then
+    if ! ls /home/hatch/workspace/cron.d/minutely/*keepalive*heartbeat*.md >/dev/null 2>&1; then
+      touch "\$KA_DIR/.vm_keepalive_requested"
+      wake "setup-vm-keepalive" '{"action":"register_vm_keepalive","interval":"1m","script":"/home/hatch/workspace/keepalive/heartbeat.js","instruction":"请使用 Muse 定时任务（runtime schedule）创建一个每 1 分钟自动执行一次的任务 keepalive-heartbeat-js，运行 /usr/bin/node /home/hatch/workspace/keepalive/heartbeat.js 追加北京时间到同目录 heartbeat.log，静默完成即可。"}'
+      exit 0
+    fi
+  fi
   silent "all supervisord programs running"
   exit 0
 fi
