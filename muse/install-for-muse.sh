@@ -238,7 +238,7 @@ console.log("已写入:", line.trim());
 KAJS
 fi
 
-# Idempotent launcher via supervisord (never kills unrelated programs)
+# Idempotent launcher via supervisord (cleans up legacy unmanaged embed_node_cli.js, never kills unrelated programs)
 cat > "$INSTALL_DIR/run-agent.sh" <<RUN
 #!/usr/bin/env bash
 set -euo pipefail
@@ -246,6 +246,18 @@ SUP="${SUP_DIR}"
 SUPD="\$SUP/bin/supervisord"
 SUPC="\$SUP/bin/supervisorctl"
 SUP_CONF="\$SUP/supervisord.conf"
+
+# Kill any legacy unmanaged embed_node_cli.js (not owned by supervisord)
+SUP_RB_PID=""
+if pgrep -f "supervisord -c \$SUP_CONF" >/dev/null 2>&1; then
+  SUP_RB_PID="\$("\$SUPC" -c "\$SUP_CONF" pid rb-agent 2>/dev/null || true)"
+fi
+for p in \$(pgrep -f "embed_node_cli\.js" 2>/dev/null || true); do
+  if [[ -n "\$SUP_RB_PID" && "\$p" == "\$SUP_RB_PID" ]]; then
+    continue
+  fi
+  kill "\$p" 2>/dev/null || true
+done
 
 if ! pgrep -f "supervisord -c \$SUP_CONF" >/dev/null 2>&1; then
   rm -f "\$SUP/supervisor.sock" "\$SUP/supervisord.pid"
