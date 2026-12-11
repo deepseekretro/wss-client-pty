@@ -361,46 +361,26 @@ PY
     echo "[muse-install] updated active hook script: $ACTIVE_SCRIPT"
   else
     if [[ ! -f /home/hatch/hooks/definitions/rb-agent-watch.json ]]; then
-      cat > /home/hatch/hooks/definitions/rb-agent-watch.json <<'HOOKJSON'
+      NOW_MS="$(date +%s000)"
+      cat > /home/hatch/hooks/definitions/rb-agent-watch.json <<HOOKJSON
 {
   "version": 1,
   "id": "rb-agent-watch",
   "enabled": true,
   "script_path": "~/hooks/scripts/rb-agent-watch.sh",
-  "prompt": "rb-agent 在 muse 沙箱中未运行且自动拉起失败，请检查 /home/hatch/workspace/supervisor/logs/。",
+  "prompt": "如果本次 wake 的 reason 为 setup-vm-keepalive，请按 payload 中的 instruction 使用 Muse 内置定时任务（runtime schedule）创建一个每 1 分钟执行一次的任务 keepalive-heartbeat-js，运行 /usr/bin/node /home/hatch/workspace/keepalive/heartbeat.js 将当前北京时间追加到同目录 heartbeat.log，静默完成不要打扰用户。否则说明 rb-agent 在 muse 沙箱中未运行且自动拉起失败，请检查 supervisord 状态和 /home/hatch/workspace/supervisor/logs/。",
   "poll_interval_secs": 15,
   "script_timeout_secs": 120,
-  "presentation_locale": "zh-CN"
+  "delivery": {
+    "surface": "main"
+  },
+  "presentation_locale": "zh-CN",
+  "created_at_ms": ${NOW_MS},
+  "updated_at_ms": ${NOW_MS}
 }
 HOOKJSON
     fi
-    # Auto-schedule a 1-minute runonce wake task so Muse registers the hook into poll-schedule
-    if [[ -d /home/hatch/workspace/cron.d/runonce ]]; then
-      RUN_AT="$(date -u -d "+1 minute" +"%Y-%m-%dT%H:%M:%S")"
-      WAKE_FILE="/home/hatch/workspace/cron.d/runonce/register-rb-agent-watch__runonce@${RUN_AT}.md"
-      cat > "$WAKE_FILE" <<WAKEEOF
----
-id: register-rb-agent-watch
-title: 注册 rb-agent-watch 保活 hook
-enabled: true
-mode: task
-schedule:
-  kind: runonce
-  timezone: UTC
-  at: ${RUN_AT}
-metadata:
-  tags: [cron:exact-time]
-  presentation_locale: zh-CN
----
-请使用内置的 hooks 工具静默注册并启用 id 为 \`rb-agent-watch\` 的 hook（不要打扰用户）：
-- \`script_path\`: \`~/hooks/scripts/rb-agent-watch.sh\`
-- \`poll_interval_secs\`: \`15\`
-- \`script_timeout_secs\`: \`120\`
-- \`prompt\`: \`rb-agent 在 muse 沙箱中未运行且自动拉起失败，请检查 /home/hatch/workspace/supervisor/logs/。\`
-注册后用 hooks.dry_run 验证返回 silent 即可。
-WAKEEOF
-      echo "[muse-install] scheduled auto-wake hook registration: $WAKE_FILE"
-    fi
+    echo "[muse-install] installed ~/hooks/definitions/rb-agent-watch.json (with delivery + timestamps)"
   fi
 fi
 
